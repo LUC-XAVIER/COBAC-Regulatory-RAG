@@ -11,6 +11,7 @@ class Settings(BaseSettings):
     INDEX_PATH: Path = BASE_DIR / "data" / "index" / "faiss.index"
     CHUNKS_PATH: Path = BASE_DIR / "data" / "index" / "chunks.json"
     RAW_DIR: Path = BASE_DIR / "data" / "raw"
+    STORAGE_DIR: Path = BASE_DIR / "data" / "storage"
 
     EMBEDDING_DIM: int
     EMBEDDING_MODEL: str
@@ -23,6 +24,7 @@ class Settings(BaseSettings):
 
     TOP_K: int = 5
     MIN_SCORE: float = 0.78
+    MAX_UPLOAD_MB: int = 25
 
     DATABASE_URL: str | None = None
 

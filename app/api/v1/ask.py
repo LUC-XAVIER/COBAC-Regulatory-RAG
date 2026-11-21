@@ -1,7 +1,11 @@
 import openai
 from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 from app.core.config import settings
+from app.db.models import Chunk
+from app.db.session import get_session
 from app.dependencies import get_rag_service
 from app.schemas.ask import AskRequest, AskResponse
 from app.services.rag_service import RAGService
@@ -9,15 +13,17 @@ from app.services.rag_service import RAGService
 router = APIRouter()
 
 
-# Plain "def" (not "async def"): the work below blocks, so FastAPI runs it in a thread pool
-# and the server stays responsive while one request waits for the language model.
 @router.post("/ask", response_model=AskResponse)
-def ask(body: AskRequest, rag: RAGService = Depends(get_rag_service)):
+def ask(
+    body: AskRequest,
+    rag: RAGService = Depends(get_rag_service),
+    session: Session = Depends(get_session),
+):
     question = body.question.strip()
     if not question:
         raise HTTPException(status_code=400, detail="Question must not be empty.")
 
-    if not settings.INDEX_PATH.exists():
+    if session.scalar(select(Chunk.id).limit(1)) is None:
         raise HTTPException(
             status_code=422,
             detail="No documents indexed yet. Please ingest PDFs first via /api/v1/ingest.",
