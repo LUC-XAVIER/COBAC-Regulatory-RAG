@@ -19,6 +19,8 @@ class Document(Base):
     filename: Mapped[str] = mapped_column(String(255))
     title: Mapped[str] = mapped_column(String(500))
     sha256: Mapped[str] = mapped_column(String(64), unique=True)  # same file cannot be ingested twice
+    storage_key: Mapped[str] = mapped_column(String(255))         # where the original PDF is stored
+    size_bytes: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0")
     doc_type: Mapped[str | None] = mapped_column(String(50))      # reglement, decision, circulaire, ...
     issuer: Mapped[str | None] = mapped_column(String(50))        # COBAC, BEAC, CEMAC
     reference: Mapped[str | None] = mapped_column(String(100))    # e.g. "EMF 2018/01"
