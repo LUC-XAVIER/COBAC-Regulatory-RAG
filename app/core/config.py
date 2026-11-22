@@ -8,8 +8,6 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
     DATA_DIR: Path = BASE_DIR / "data"
-    INDEX_PATH: Path = BASE_DIR / "data" / "index" / "faiss.index"
-    CHUNKS_PATH: Path = BASE_DIR / "data" / "index" / "chunks.json"
     RAW_DIR: Path = BASE_DIR / "data" / "raw"
     STORAGE_DIR: Path = BASE_DIR / "data" / "storage"
 
