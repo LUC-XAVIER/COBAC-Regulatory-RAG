@@ -1,0 +1,59 @@
+from app.core.security import (
+    csrf_token_for,
+    hash_password,
+    hash_token,
+    new_token,
+    password_problems,
+    verify_password,
+)
+from app.services.rate_limit import RateLimiter
+
+
+class TestPasswords:
+    def test_hash_and_verify(self):
+        stored = hash_password("correct horse battery staple")
+        assert stored.startswith("$argon2id$")
+        assert verify_password(stored, "correct horse battery staple")
+        assert not verify_password(stored, "wrong password entirely")
+
+    def test_same_password_gives_different_hashes(self):
+        assert hash_password("correct horse battery staple") != hash_password("correct horse battery staple")
+
+    def test_garbage_hash_is_rejected_not_crashed(self):
+        assert not verify_password("not-a-hash", "whatever")
+
+    def test_problems(self):
+        assert password_problems("correct horse battery staple") == []
+        assert any("at least" in p for p in password_problems("short"))
+        assert any("repeated" in p for p in password_problems("aaaaaaaaaaaaaaaa"))
+        assert any("common" in p for p in password_problems("123456789012"))
+        assert any("email" in p for p in password_problems("alice.martin-2025!", "alice.martin@bank.cm"))
+        assert any("at most" in p for p in password_problems("x" * 200))
+
+
+class TestTokens:
+    def test_tokens_are_random_and_hash_is_stable(self):
+        assert new_token() != new_token()
+        assert hash_token("abc") == hash_token("abc")
+        assert len(hash_token("abc")) == 64
+
+    def test_csrf_token_depends_on_session_and_secret(self):
+        a = csrf_token_for("session-1", "secret")
+        assert a == csrf_token_for("session-1", "secret")
+        assert a != csrf_token_for("session-2", "secret")
+        assert a != csrf_token_for("session-1", "other-secret")
+
+
+class TestRateLimiter:
+    def test_blocks_after_limit_and_recovers(self):
+        limiter = RateLimiter(limit=2, window_seconds=60)
+        assert limiter.allow("ip", now=0)
+        assert limiter.allow("ip", now=1)
+        assert not limiter.allow("ip", now=2)
+        assert limiter.allow("ip", now=61)  # the first hit has left the window
+
+    def test_keys_are_independent(self):
+        limiter = RateLimiter(limit=1, window_seconds=60)
+        assert limiter.allow("a", now=0)
+        assert limiter.allow("b", now=0)
+        assert not limiter.allow("a", now=1)

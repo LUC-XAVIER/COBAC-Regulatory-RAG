@@ -1,13 +1,15 @@
 import os
+
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api.v1 import ask, ingest
+from app.api.v1 import ask, auth, ingest
+from app.core.config import settings
 from app.dependencies import get_embedding_model
 
 logger = logging.getLogger("uvicorn.error")
@@ -20,23 +22,36 @@ async def lifespan(app: FastAPI):
     get_embedding_model()
     logger.info("Embedding model ready.")
     yield
-    # Code after yield would run at shutdown (nothing to clean up here)
 
 
 app = FastAPI(
     title="COBAC Regulatory RAG",
     description="RAG system for COBAC, CEMAC and BEAC financial regulations",
-    version="0.1.0",
+    version="0.2.0",
     lifespan=lifespan,
 )
 
+# Cookies need an explicit list of allowed origins: browsers refuse "*" together with credentials.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=settings.CORS_ORIGINS,
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+    allow_headers=["Content-Type", "X-CSRF-Token"],
 )
 
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault("Cache-Control", "no-store")
+    return response
+
+
+app.include_router(auth.router, prefix="/api/v1", tags=["Auth"])
 app.include_router(ingest.router, prefix="/api/v1", tags=["Ingest"])
 app.include_router(ask.router, prefix="/api/v1", tags=["Ask"])
 

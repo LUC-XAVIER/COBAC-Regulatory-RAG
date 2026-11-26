@@ -1,5 +1,6 @@
 from pathlib import Path
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import Field
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 
@@ -26,5 +27,14 @@ class Settings(BaseSettings):
 
     DATABASE_URL: str | None = None
 
+    SECRET_KEY: str = Field(min_length=32)
+    COOKIE_SECURE: bool = True
+    SESSION_IDLE_MINUTES: int = 30
+    SESSION_MAX_HOURS: int = 12
+    MAX_LOGIN_ATTEMPTS: int = 5
+    LOCKOUT_MINUTES: int = 15
+    LOGIN_RATE_LIMIT_PER_MINUTE: int = 10
+    CORS_ORIGINS: list[str] = ["http://localhost:5173"]
+    
 
 settings = Settings()
