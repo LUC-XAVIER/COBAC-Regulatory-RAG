@@ -37,19 +37,17 @@ def audit(
     request: Request | None = None,
     user=None,
     user_id: int | None = None,
-    organisation_id: int | None = None,
     target_type: str | None = None,
     target_id: str | None = None,
     detail: dict | None = None,
 ) -> None:
     """Queue one audit record. The caller commits."""
     if user is not None:
-        user_id, organisation_id = user.id, user.organisation_id
+        user_id = user.id
     agent = request.headers.get("user-agent") if request is not None else None
     session.add(
         AuditLog(
             user_id=user_id,
-            organisation_id=organisation_id,
             action=action,
             target_type=target_type,
             target_id=target_id,
@@ -68,7 +66,6 @@ class AuthResult:
     user: User | None
     reason: str  # ok | unknown_user | bad_password | locked | locked_now | inactive | invalid_input
     user_id: int | None = None
-    organisation_id: int | None = None
 
 
 def authenticate(session: Session, email: str, password: str) -> AuthResult:
@@ -84,13 +81,13 @@ def authenticate(session: Session, email: str, password: str) -> AuthResult:
         verify_dummy(password)
         return AuthResult(None, "unknown_user")
 
-    known = dict(user_id=user.id, organisation_id=user.organisation_id)
+    known = dict(user_id=user.id)
     now = utcnow()
 
     if user.locked_until is not None and user.locked_until > now:
         return AuthResult(None, "locked", **known)
 
-    if not user.is_active or (user.organisation is not None and not user.organisation.is_active):
+    if not user.is_active:
         verify_dummy(password)
         return AuthResult(None, "inactive", **known)
 
@@ -151,7 +148,7 @@ def get_user_for_token(session: Session, token: str) -> User | None:
         session.commit()
         return None
     user = row.user
-    if not user.is_active or (user.organisation is not None and not user.organisation.is_active):
+    if not user.is_active:
         return None
     if now - row.last_seen_at > timedelta(seconds=60):  # avoid a database write on every request
         row.last_seen_at = now

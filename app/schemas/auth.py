@@ -16,6 +16,4 @@ class UserOut(BaseModel):
     email: str
     full_name: str
     role: str
-    organisation_id: int | None
-    organisation_name: str | None
     csrf_token: str  # send it back in the X-CSRF-Token header on every POST, PUT, PATCH, DELETE

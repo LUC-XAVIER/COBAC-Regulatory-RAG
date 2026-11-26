@@ -1,9 +1,11 @@
 import io
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
 from sqlalchemy import func, select
 
+from app.api.auth_deps import require_admin
 from app.core.config import settings
 from app.db.models import Chunk as ChunkRow
 from app.db.models import Document
@@ -27,6 +29,7 @@ def use(session, storage):
     app.dependency_overrides[get_session] = lambda: session
     app.dependency_overrides[get_storage] = lambda: storage
     app.dependency_overrides[get_embedding_model] = lambda: FakeEmbedding()
+    app.dependency_overrides[require_admin] = lambda: SimpleNamespace(id=1, role="admin")
 
 
 def post_pdf(client, name="test.pdf", data=PDF):

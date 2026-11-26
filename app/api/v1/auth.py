@@ -33,8 +33,6 @@ def _user_out(user: User, session_token: str) -> UserOut:
         email=user.email,
         full_name=user.full_name,
         role=user.role,
-        organisation_id=user.organisation_id,
-        organisation_name=user.organisation.name if user.organisation else None,
         csrf_token=csrf_token_for(session_token, settings.SECRET_KEY),
     )
 
@@ -62,7 +60,7 @@ def login(body: LoginRequest, request: Request, response: Response, session: Ses
     if result.user is None:
         audit(
             session, "login_failed", request=request,
-            user_id=result.user_id, organisation_id=result.organisation_id,
+            user_id=result.user_id,
             detail={"reason": result.reason},
         )
         session.commit()  # keeps the failed-attempt counter and the lockout

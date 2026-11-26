@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.security import csrf_token_for
-from app.db.models import ROLE_ORG_ADMIN, ROLE_SUPER_ADMIN, User
+from app.db.models import ROLE_ADMIN, User
 from app.db.session import get_session
 from app.services.auth_service import get_user_for_token
 
@@ -44,5 +44,4 @@ def require_roles(*roles: str):
     return dependency
 
 
-require_admin = require_roles(ROLE_ORG_ADMIN, ROLE_SUPER_ADMIN)
-require_super_admin = require_roles(ROLE_SUPER_ADMIN)
+require_admin = require_roles(ROLE_ADMIN)

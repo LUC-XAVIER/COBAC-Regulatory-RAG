@@ -3,11 +3,12 @@ from datetime import timedelta
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from app.api.v1 import auth as auth_api
 from app.core.config import settings
 from app.core.security import hash_password
-from app.db.models import AuditLog, Organisation, User, UserSession
+from app.db.models import AuditLog, User, UserSession
 from app.db.session import get_session
 from app.main import app
 from app.services.auth_service import utcnow
@@ -26,18 +27,8 @@ def _setup(monkeypatch, db_session):
     auth_api.login_limiter.reset()
 
 
-def make_user(session, email="alice@bank.cm", role="user", org_name="Bank X", password=PASSWORD, **extra):
-    org = None
-    if role != "super_admin":
-        org = session.scalar(select(Organisation).where(Organisation.name == org_name))
-        if org is None:
-            org = Organisation(name=org_name)
-            session.add(org)
-            session.flush()
-    user = User(
-        email=email, full_name="Test User", password_hash=hash_password(password),
-        role=role, organisation_id=org.id if org else None, **extra,
-    )
+def make_user(session, email="alice@bank.cm", role="user", password=PASSWORD, **extra):
+    user = User(email=email, full_name="Test User", password_hash=hash_password(password), role=role, **extra)
     session.add(user)
     session.commit()
     return user
@@ -59,7 +50,7 @@ class TestLogin:
         assert response.status_code == 200
         body = response.json()
         assert body["email"] == "alice@bank.cm"
-        assert body["organisation_name"] == "Bank X"
+        assert body["role"] == "user"
         assert "password" not in str(body)
 
         cookies = response.headers.get_list("set-cookie")
@@ -88,12 +79,6 @@ class TestLogin:
 
     def test_inactive_user_cannot_log_in(self, client, db_session):
         make_user(db_session, is_active=False)
-        assert login(client).status_code == 401
-
-    def test_deactivated_organisation_blocks_login(self, client, db_session):
-        user = make_user(db_session)
-        user.organisation.is_active = False
-        db_session.commit()
         assert login(client).status_code == 401
 
     def test_lockout_after_too_many_failures(self, client, db_session, monkeypatch):
@@ -213,20 +198,16 @@ class TestRoles:
         headers = csrf(login(client))
         assert client.post("/api/v1/ingest", headers=headers).status_code == 403
 
-    def test_org_admin_cannot_ingest_either(self, client, db_session):
-        make_user(db_session, email="boss@bank.cm", role="org_admin")
-        headers = csrf(login(client, "boss@bank.cm"))
-        assert client.post("/api/v1/ingest", headers=headers).status_code == 403
-
-    def test_super_admin_passes_the_role_check(self, client, db_session):
-        make_user(db_session, email="root@platform.cm", role="super_admin")
-        headers = csrf(login(client, "root@platform.cm"))
+    def test_admin_passes_the_role_check(self, client, db_session):
+        make_user(db_session, email="root@bank.cm", role="admin")
+        headers = csrf(login(client, "root@bank.cm"))
         # no files sent, so the request is rejected for that reason (422), not for permissions
         assert client.post("/api/v1/ingest", headers=headers).status_code == 422
 
     def test_ask_requires_login(self, client):
         assert client.post("/api/v1/ask", json={"question": "Question ?"}).status_code == 401
 
-    def test_super_admin_has_no_organisation(self, db_session):
-        make_user(db_session, email="root@platform.cm", role="super_admin")
-        assert db_session.scalar(select(User)).organisation_id is None
+    def test_only_user_and_admin_roles_exist(self, db_session):
+        with pytest.raises(IntegrityError):
+            make_user(db_session, email="x@bank.cm", role="org_admin")
+        db_session.rollback()

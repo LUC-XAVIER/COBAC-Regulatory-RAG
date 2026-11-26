@@ -1,22 +1,28 @@
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from sqlalchemy.orm import Session
 
+from app.api.auth_deps import require_admin
 from app.core.config import settings
+from app.db.models import User
 from app.db.session import get_session
 from app.dependencies import get_embedding_model, get_storage
 from app.schemas.ingest import IngestResponse, Status
+from app.services.auth_service import audit
 from app.services.document_service import IngestOutcome, ingest_pdf
 
 router = APIRouter()
 
 
+# Only administrators add documents to the library.
 # Plain "def": reading, embedding and saving block, so FastAPI runs this in a thread pool.
 @router.post("/ingest", response_model=IngestResponse)
 def ingest(
+    request: Request,
     files: list[UploadFile] = File(...),
     session: Session = Depends(get_session),
     storage=Depends(get_storage),
     embedding_model=Depends(get_embedding_model),
+    user: User = Depends(require_admin),
 ):
     if not files:
         raise HTTPException(status_code=400, detail="No files provided.")
@@ -46,6 +52,11 @@ def ingest(
             skipped.append(name)
         else:
             failed.append(name)
+
+    for names, action in ((ingested, "document_ingested"), (skipped, "document_skipped"), (failed, "document_failed")):
+        for name in names:
+            audit(session, action, request=request, user=user, target_type="document", target_id=name)
+    session.commit()
 
     if failed and (ingested or skipped):
         status = Status.PARTIAL

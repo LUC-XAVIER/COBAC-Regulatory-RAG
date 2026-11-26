@@ -1,4 +1,4 @@
-"""organisations, users, sessions and the audit log
+"""users, sessions and the audit log
 
 Revision ID: 0003
 Revises: 0002
@@ -15,17 +15,8 @@ depends_on = None
 
 def upgrade() -> None:
     op.create_table(
-        "organisations",
-        sa.Column("id", sa.Integer, primary_key=True),
-        sa.Column("name", sa.String(200), nullable=False, unique=True),
-        sa.Column("is_active", sa.Boolean, nullable=False, server_default=sa.true()),
-        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
-    )
-
-    op.create_table(
         "users",
         sa.Column("id", sa.Integer, primary_key=True),
-        sa.Column("organisation_id", sa.Integer, sa.ForeignKey("organisations.id", ondelete="RESTRICT")),
         sa.Column("email", sa.String(320), nullable=False, unique=True),
         sa.Column("full_name", sa.String(200), nullable=False),
         sa.Column("password_hash", sa.String(255), nullable=False),
@@ -36,11 +27,9 @@ def upgrade() -> None:
         sa.Column("last_login_at", sa.DateTime(timezone=True)),
         sa.Column("password_changed_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
-        sa.CheckConstraint("role IN ('user', 'org_admin', 'super_admin')", name="ck_users_role"),
-        sa.CheckConstraint("(role = 'super_admin') = (organisation_id IS NULL)", name="ck_users_org_matches_role"),
+        sa.CheckConstraint("role IN ('user', 'admin')", name="ck_users_role"),
         sa.CheckConstraint("email = lower(email)", name="ck_users_email_lowercase"),
     )
-    op.create_index("ix_users_organisation_id", "users", ["organisation_id"])
 
     op.create_table(
         "sessions",
@@ -60,7 +49,6 @@ def upgrade() -> None:
         sa.Column("id", sa.BigInteger, primary_key=True),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
         sa.Column("user_id", sa.Integer),
-        sa.Column("organisation_id", sa.Integer),
         sa.Column("action", sa.String(50), nullable=False),
         sa.Column("target_type", sa.String(50)),
         sa.Column("target_id", sa.String(255)),
@@ -94,7 +82,8 @@ def upgrade() -> None:
 def downgrade() -> None:
     op.execute("DROP TRIGGER IF EXISTS audit_log_no_change ON audit_log")
     op.execute("DROP FUNCTION IF EXISTS audit_log_append_only()")
-    op.drop_table("audit_log")
-    op.drop_table("sessions")
-    op.drop_table("users")
-    op.drop_table("organisations")
+    op.execute("DROP TABLE IF EXISTS audit_log")
+    op.execute("DROP TABLE IF EXISTS sessions")
+    op.execute("DROP TABLE IF EXISTS users")
+    # an earlier draft of this migration created this table; harmless if it does not exist
+    op.execute("DROP TABLE IF EXISTS organisations")

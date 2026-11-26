@@ -1,7 +1,9 @@
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import openai
 
+from app.api.auth_deps import get_current_user
 from app.db.session import get_session
 from app.dependencies import get_rag_service
 from app.main import app
@@ -16,6 +18,7 @@ def fake_session(has_chunks: bool):
 
 def use(session, rag=None):
     app.dependency_overrides[get_session] = lambda: session
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(id=1, role="user")
     if rag is not None:
         app.dependency_overrides[get_rag_service] = lambda: rag
 
