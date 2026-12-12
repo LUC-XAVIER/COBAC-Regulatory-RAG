@@ -1,6 +1,8 @@
+import hmac
 from pathlib import Path
+
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from pydantic import Field
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 
@@ -28,6 +30,7 @@ class Settings(BaseSettings):
     DATABASE_URL: str | None = None
 
     SECRET_KEY: str = Field(min_length=32)
+    AUDIT_HMAC_KEY: str = Field(min_length=32)
     COOKIE_SECURE: bool = True
     SESSION_IDLE_MINUTES: int = 30
     SESSION_MAX_HOURS: int = 12
@@ -35,6 +38,12 @@ class Settings(BaseSettings):
     LOCKOUT_MINUTES: int = 15
     LOGIN_RATE_LIMIT_PER_MINUTE: int = 10
     CORS_ORIGINS: list[str] = ["http://localhost:5173"]
-    
+
+    @model_validator(mode="after")
+    def _distinct_audit_hmac_key(self) -> "Settings":
+        if hmac.compare_digest(self.AUDIT_HMAC_KEY, self.SECRET_KEY):
+            raise ValueError("AUDIT_HMAC_KEY must be distinct from SECRET_KEY")
+        return self
+
 
 settings = Settings()
