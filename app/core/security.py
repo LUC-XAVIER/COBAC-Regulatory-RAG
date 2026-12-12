@@ -66,3 +66,8 @@ def hash_token(token: str) -> str:
 def csrf_token_for(session_token: str, secret: str) -> str:
     """A value tied to one login. An attacker's page cannot compute it without the secret."""
     return hmac.new(secret.encode(), session_token.encode(), hashlib.sha256).hexdigest()
+
+
+def audit_hmac(value: str, key: str) -> str:
+    """Keyed SHA-256 digest for audit traceability without storing raw sensitive text."""
+    return hmac.new(key.encode(), value.encode("utf-8"), hashlib.sha256).hexdigest()

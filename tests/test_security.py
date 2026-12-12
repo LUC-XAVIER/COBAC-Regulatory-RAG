@@ -1,4 +1,12 @@
+import hashlib
+import hmac
+
+import pytest
+from pydantic import ValidationError
+
+from app.core.config import Settings
 from app.core.security import (
+    audit_hmac,
     csrf_token_for,
     hash_password,
     hash_token,
@@ -42,6 +50,32 @@ class TestTokens:
         assert a == csrf_token_for("session-1", "secret")
         assert a != csrf_token_for("session-2", "secret")
         assert a != csrf_token_for("session-1", "other-secret")
+
+    def test_audit_hmac_is_deterministic_and_key_dependent(self):
+        key = "a" * 32
+        question = "Quelle est la durée maximale ?"
+        expected = hmac.new(key.encode(), question.encode("utf-8"), hashlib.sha256).hexdigest()
+        digest = audit_hmac(question, key)
+        assert digest == expected
+        assert len(digest) == 64
+        assert digest != audit_hmac(question, "b" * 32)
+        assert digest != audit_hmac("autre question", key)
+
+    def test_settings_rejects_reusing_secret_key_for_audit_hmac_key(self):
+        same_key = "x" * 32
+        with pytest.raises(ValidationError, match="AUDIT_HMAC_KEY"):
+            Settings(
+                _env_file=None,
+                EMBEDDING_DIM=384,
+                EMBEDDING_MODEL="intfloat/multilingual-e5-small",
+                MAX_CHARS=1800,
+                OVERLAP_CHARS=200,
+                NVIDIA_API_KEY="test-key",
+                NVIDIA_BASE_URL="https://example.invalid/v1",
+                NVIDIA_MODEL="test-model",
+                SECRET_KEY=same_key,
+                AUDIT_HMAC_KEY=same_key,
+            )
 
 
 class TestRateLimiter:
