@@ -204,10 +204,15 @@ class TestRoles:
         # no files sent, so the request is rejected for that reason (422), not for permissions
         assert client.post("/api/v1/ingest", headers=headers).status_code == 422
 
+    def test_superadmin_passes_the_admin_role_check(self, client, db_session):
+        make_user(db_session, email="super@bank.cm", role="superadmin")
+        headers = csrf(login(client, "super@bank.cm"))
+        assert client.post("/api/v1/ingest", headers=headers).status_code == 422
+
     def test_ask_requires_login(self, client):
         assert client.post("/api/v1/ask", json={"question": "Question ?"}).status_code == 401
 
-    def test_only_user_and_admin_roles_exist(self, db_session):
+    def test_only_defined_roles_exist(self, db_session):
         with pytest.raises(IntegrityError):
             make_user(db_session, email="x@bank.cm", role="org_admin")
         db_session.rollback()

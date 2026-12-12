@@ -22,6 +22,7 @@ from app.core.config import settings
 
 ROLE_USER = "user"
 ROLE_ADMIN = "admin"
+ROLE_SUPERADMIN = "superadmin"
 
 
 class Base(DeclarativeBase):
@@ -93,7 +94,7 @@ class User(Base):
     email: Mapped[str] = mapped_column(String(320), unique=True)  # always stored in lower case
     full_name: Mapped[str] = mapped_column(String(200))
     password_hash: Mapped[str] = mapped_column(String(255))       # Argon2id, never the password
-    role: Mapped[str] = mapped_column(String(20))                 # user | admin
+    role: Mapped[str] = mapped_column(String(20))                 # user | admin | superadmin
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())
     failed_login_count: Mapped[int] = mapped_column(default=0, server_default="0")
     locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -106,7 +107,7 @@ class User(Base):
     )
 
     __table_args__ = (
-        CheckConstraint("role IN ('user', 'admin')", name="ck_users_role"),
+        CheckConstraint("role IN ('user', 'admin', 'superadmin')", name="ck_users_role"),
         CheckConstraint("email = lower(email)", name="ck_users_email_lowercase"),
     )
 
