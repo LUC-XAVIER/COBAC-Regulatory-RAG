@@ -77,6 +77,22 @@ class TestTokens:
                 AUDIT_HMAC_KEY=same_key,
             )
 
+    def test_settings_handles_non_ascii_keys_without_type_error(self):
+        base = {
+            "_env_file": None,
+            "EMBEDDING_DIM": 384,
+            "EMBEDDING_MODEL": "intfloat/multilingual-e5-small",
+            "MAX_CHARS": 1800,
+            "OVERLAP_CHARS": 200,
+            "NVIDIA_API_KEY": "test-key",
+            "NVIDIA_BASE_URL": "https://example.invalid/v1",
+            "NVIDIA_MODEL": "test-model",
+        }
+        with pytest.raises(ValidationError, match="AUDIT_HMAC_KEY"):
+            Settings(**base, SECRET_KEY="é" * 32, AUDIT_HMAC_KEY="é" * 32)
+        cfg = Settings(**base, SECRET_KEY="é" * 32, AUDIT_HMAC_KEY="à" * 32)
+        assert cfg.SECRET_KEY != cfg.AUDIT_HMAC_KEY
+
 
 class TestRateLimiter:
     def test_blocks_after_limit_and_recovers(self):

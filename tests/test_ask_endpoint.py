@@ -5,7 +5,8 @@ from unittest.mock import MagicMock
 
 import openai
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, text
+from sqlalchemy.exc import DataError
 
 from app.api.auth_deps import get_current_user
 from app.core.config import settings
@@ -120,17 +121,27 @@ class TestAskEndpoint:
         assert session.commit.called
 
     def test_returns_502_when_the_language_model_fails(self, client):
+        question = "Question ?"
         rag = MagicMock()
         rag.answer.side_effect = openai.OpenAIError("boom")
         session = fake_session(True)
         use(session, rag, role="user", user_id=9)
-        assert client.post("/api/v1/ask", json={"question": "Question ?"}).status_code == 502
+        assert client.post("/api/v1/ask", json={"question": question}).status_code == 502
 
+        expected_hmac = hmac.new(
+            settings.AUDIT_HMAC_KEY.encode(),
+            question.encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
         audit_rows = added_audit_rows(session)
         assert len(audit_rows) == 1
         assert audit_rows[0].action == "ask_failed"
         assert audit_rows[0].user_id == 9
-        assert audit_rows[0].detail == {"reason": "llm_unavailable"}
+        assert audit_rows[0].detail == {
+            "reason": "llm_unavailable",
+            "question_length": len(question),
+            "question_hmac": expected_hmac,
+        }
         assert session.commit.called
 
     def test_returns_502_even_if_audit_commit_fails(self, client):
@@ -152,6 +163,7 @@ class TestAskEndpoint:
         with pytest.raises(RuntimeError, match="unexpected failure"):
             client.post("/api/v1/ask", json={"question": "Question ?"})
 
+        assert session.rollback.called
         audit_rows = added_audit_rows(session)
         assert len(audit_rows) == 1
         assert audit_rows[0].action == "ask_failed"
@@ -246,3 +258,19 @@ class TestAskEndpointWithDatabase:
         assert len(rows) == 1
         assert rows[0].user_id == user.id
         assert rows[0].detail == {"reason": "no_documents"}
+
+    def test_persists_ask_failed_audit_log_after_db_error_during_rag(self, client, db_session):
+        user, headers = self._login_user(client, db_session, email="analyst3@bank.cm")
+        self._add_indexed_chunk(db_session)
+
+        rag = MagicMock()
+        rag.answer.side_effect = lambda *_args, **_kwargs: db_session.execute(text("SELECT 1/0"))
+        app.dependency_overrides[get_rag_service] = lambda: rag
+
+        with pytest.raises(DataError):
+            client.post("/api/v1/ask", json={"question": "Question ?"}, headers=headers)
+
+        rows = db_session.scalars(select(AuditLog).where(AuditLog.action == "ask_failed")).all()
+        assert len(rows) == 1
+        assert rows[0].user_id == user.id
+        assert rows[0].detail == {"reason": "internal_error"}

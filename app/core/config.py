@@ -1,4 +1,3 @@
-import hmac
 from pathlib import Path
 
 from pydantic import Field, model_validator
@@ -41,7 +40,7 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _distinct_audit_hmac_key(self) -> "Settings":
-        if hmac.compare_digest(self.AUDIT_HMAC_KEY, self.SECRET_KEY):
+        if self.AUDIT_HMAC_KEY == self.SECRET_KEY:
             raise ValueError("AUDIT_HMAC_KEY must be distinct from SECRET_KEY")
         return self
 

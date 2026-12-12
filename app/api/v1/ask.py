@@ -91,7 +91,11 @@ def ask(
             "ask_failed",
             request=request,
             user=user,
-            detail={"reason": "llm_unavailable"},
+            detail={
+                "reason": "llm_unavailable",
+                "question_length": len(question),
+                "question_hmac": audit_hmac(question, settings.AUDIT_HMAC_KEY),
+            },
             swallow_errors=True,
         )
         # the real reason is logged by Generator
@@ -103,6 +107,8 @@ def ask(
             ),
         ) from None
     except Exception:
+        # Clear any aborted SQL transaction before recording the audit row.
+        session.rollback()
         _record_audit(
             session,
             "ask_failed",
@@ -113,6 +119,7 @@ def ask(
         )
         raise
 
+    # Fail closed: do not return an unaudited regulatory answer.
     _record_audit(
         session,
         "ask_query",
