@@ -1,3 +1,5 @@
+from typing import Annotated
+
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from sqlalchemy.orm import Session
 
@@ -6,7 +8,12 @@ from app.core.config import settings
 from app.core.security import csrf_token_for
 from app.db.models import User
 from app.db.session import get_session
-from app.schemas.auth import ChangePasswordRequest, LoginRequest, UserOut
+from app.schemas.auth import (
+    AcceptInviteRequest,
+    ChangePasswordRequest,
+    LoginRequest,
+    UserOut,
+)
 from app.services.auth_service import (
     WeakPassword,
     WrongPassword,
@@ -16,6 +23,13 @@ from app.services.auth_service import (
     client_ip,
     create_session,
     delete_session,
+)
+from app.services.invite_service import (
+    InvalidInviteError,
+    InviteAlreadyUsedError,
+    InviteExpiredError,
+    UserAlreadyExistsError,
+    accept_invitation,
 )
 from app.services.rate_limit import RateLimiter
 
@@ -107,3 +121,50 @@ def change_password_endpoint(
     audit(session, "password_changed", request=request, user=user)
     session.commit()
     return {"detail": "Password changed. Other devices have been logged out."}
+
+
+@router.post("/auth/accept-invite", response_model=UserOut, status_code=201)
+def accept_invite_endpoint(
+    body: AcceptInviteRequest,
+    request: Request,
+    response: Response,
+    session: Annotated[Session, Depends(get_session)],
+):
+    if not login_limiter.allow(client_ip(request) or "unknown"):
+        raise HTTPException(status_code=429, detail="Too many attempts. Please try again in a minute.")
+
+    if not body.full_name.strip():
+        raise HTTPException(status_code=422, detail="Full name is required.")
+
+    try:
+        user = accept_invitation(session, body.token, body.full_name, body.password)
+    except InvalidInviteError:
+        audit(session, "invite_accept_failed", request=request, detail={"reason": "invalid_token"})
+        session.commit()
+        raise HTTPException(status_code=400, detail="Invalid invitation token.")
+    except InviteAlreadyUsedError:
+        audit(session, "invite_accept_failed", request=request, detail={"reason": "already_used"})
+        session.commit()
+        raise HTTPException(status_code=410, detail="This invitation has already been used.")
+    except InviteExpiredError:
+        audit(session, "invite_accept_failed", request=request, detail={"reason": "expired"})
+        session.commit()
+        raise HTTPException(status_code=410, detail="This invitation has expired.")
+    except UserAlreadyExistsError:
+        raise HTTPException(status_code=409, detail="A user with this email already exists.")
+    except WeakPassword as exc:
+        raise HTTPException(status_code=422, detail="Password " + "; ".join(exc.problems) + ".")
+
+    token = create_session(session, user, request)
+    audit(
+        session,
+        "invite_accepted",
+        request=request,
+        user=user,
+        target_type="user",
+        target_id=str(user.id),
+        detail={"role": user.role},
+    )
+    session.commit()
+    _set_cookies(response, token)
+    return _user_out(user, token)

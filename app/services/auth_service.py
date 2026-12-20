@@ -160,6 +160,12 @@ def delete_session(session: Session, token: str) -> None:
     session.execute(delete(UserSession).where(UserSession.token_hash == hash_token(token)))
 
 
+def revoke_user_sessions(session: Session, user_id: int) -> int:
+    """Delete all active sessions for a user immediately. Returns number of revoked sessions."""
+    result = session.execute(delete(UserSession).where(UserSession.user_id == user_id))
+    return int(result.rowcount or 0)
+
+
 # --------------------------------------------------------- password change
 
 

@@ -11,6 +11,12 @@ class ChangePasswordRequest(BaseModel):
     new_password: str = Field(max_length=1024)
 
 
+class AcceptInviteRequest(BaseModel):
+    token: str = Field(min_length=1, max_length=256)
+    full_name: str = Field(min_length=1, max_length=200)
+    password: str = Field(max_length=1024)
+
+
 class UserOut(BaseModel):
     id: int
     email: str
