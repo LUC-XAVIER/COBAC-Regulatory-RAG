@@ -1,0 +1,130 @@
+from datetime import timedelta
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.core.config import settings
+from app.core.security import hash_password, hash_token, new_token, password_problems
+from app.db.models import ROLE_ADMIN, ROLE_SUPERADMIN, ROLE_USER, User, UserInvitation
+from app.services.auth_service import WeakPassword, utcnow
+
+VALID_ROLES = {ROLE_USER, ROLE_ADMIN, ROLE_SUPERADMIN}
+
+
+class InvalidEmailError(Exception):
+    pass
+
+
+class InvalidRoleError(Exception):
+    pass
+
+
+class UserAlreadyExistsError(Exception):
+    pass
+
+
+class InvalidInviteError(Exception):
+    pass
+
+
+class InviteExpiredError(Exception):
+    pass
+
+
+class InviteAlreadyUsedError(Exception):
+    pass
+
+
+def normalize_email(email: str) -> str:
+    cleaned = email.strip().lower()
+    if not cleaned or "@" not in cleaned:
+        raise InvalidEmailError("A valid email address is required.")
+    local, _, domain = cleaned.partition("@")
+    if not local or not domain or "." not in domain or " " in cleaned:
+        raise InvalidEmailError("A valid email address is required.")
+    return cleaned
+
+
+def create_invitation(
+    session: Session,
+    email: str,
+    role: str,
+    invited_by: User,
+    expire_hours: int | None = None,
+) -> tuple[UserInvitation, str]:
+    """Create a single-use user invitation. Returns (invitation, raw_token).
+
+    Only the SHA-256 hash of raw_token is persisted. The caller commits.
+    """
+    normalized = normalize_email(email)
+    if role not in VALID_ROLES:
+        raise InvalidRoleError(f"Unsupported role: {role}")
+
+    existing = session.scalar(select(User).where(User.email == normalized))
+    if existing is not None:
+        raise UserAlreadyExistsError("A user with this email already exists.")
+
+    raw_token = new_token()
+    ttl_hours = expire_hours if expire_hours is not None else settings.INVITE_EXPIRE_HOURS
+    now = utcnow()
+    invite = UserInvitation(
+        email=normalized,
+        role=role,
+        token_hash=hash_token(raw_token),
+        expires_at=now + timedelta(hours=ttl_hours),
+        invited_by=invited_by.id,
+    )
+    session.add(invite)
+    session.flush()
+    return invite, raw_token
+
+
+def accept_invitation(
+    session: Session,
+    raw_token: str,
+    full_name: str,
+    password: str,
+) -> User:
+    """Validate a single-use invite token and create the corresponding user account.
+
+    Locks the invitation row so concurrent accept requests cannot consume it twice.
+    The caller commits.
+    """
+    cleaned_token = raw_token.strip()
+    if not cleaned_token:
+        raise InvalidInviteError("Invalid invitation token.")
+
+    invite = session.scalar(
+        select(UserInvitation)
+        .where(UserInvitation.token_hash == hash_token(cleaned_token))
+        .with_for_update()
+    )
+    if invite is None:
+        raise InvalidInviteError("Invalid invitation token.")
+
+    if invite.accepted_at is not None:
+        raise InviteAlreadyUsedError("This invitation has already been used.")
+
+    now = utcnow()
+    if invite.expires_at <= now:
+        raise InviteExpiredError("This invitation has expired.")
+
+    existing = session.scalar(select(User).where(User.email == invite.email))
+    if existing is not None:
+        raise UserAlreadyExistsError("A user with this email already exists.")
+
+    problems = password_problems(password, invite.email)
+    if problems:
+        raise WeakPassword(problems)
+
+    user = User(
+        email=invite.email,
+        full_name=full_name.strip(),
+        password_hash=hash_password(password),
+        role=invite.role,
+        is_active=True,
+    )
+    session.add(user)
+    invite.accepted_at = now
+    session.flush()
+    return user
