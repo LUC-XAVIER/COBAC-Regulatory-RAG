@@ -37,6 +37,7 @@ router = APIRouter()
 
 # at most this many login attempts per minute from one address (in memory, one process)
 login_limiter = RateLimiter(limit=settings.LOGIN_RATE_LIMIT_PER_MINUTE, window_seconds=60)
+invite_limiter = RateLimiter(limit=settings.LOGIN_RATE_LIMIT_PER_MINUTE, window_seconds=60)
 
 GENERIC_LOGIN_ERROR = "Invalid email or password."
 
@@ -130,7 +131,7 @@ def accept_invite_endpoint(
     response: Response,
     session: Annotated[Session, Depends(get_session)],
 ):
-    if not login_limiter.allow(client_ip(request) or "unknown"):
+    if not invite_limiter.allow(client_ip(request) or "unknown"):
         raise HTTPException(status_code=429, detail="Too many attempts. Please try again in a minute.")
 
     if not body.full_name.strip():
@@ -151,6 +152,8 @@ def accept_invite_endpoint(
         session.commit()
         raise HTTPException(status_code=410, detail="This invitation has expired.")
     except UserAlreadyExistsError:
+        audit(session, "invite_accept_failed", request=request, detail={"reason": "user_already_exists"})
+        session.commit()
         raise HTTPException(status_code=409, detail="A user with this email already exists.")
     except WeakPassword as exc:
         raise HTTPException(status_code=422, detail="Password " + "; ".join(exc.problems) + ".")

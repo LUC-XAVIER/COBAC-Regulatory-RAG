@@ -143,17 +143,18 @@ def update_user(
             revoked_count = revoke_user_sessions(session, target.id)
             changes["revoked_sessions"] = revoked_count
 
-    action = "user_deactivated" if deactivated else "user_updated"
-    audit(
-        session,
-        action,
-        request=request,
-        user=admin,
-        target_type="user",
-        target_id=str(target.id),
-        detail=changes,
-    )
-    session.commit()
+    if changes:
+        action = "user_deactivated" if deactivated else "user_updated"
+        audit(
+            session,
+            action,
+            request=request,
+            user=admin,
+            target_type="user",
+            target_id=str(target.id),
+            detail=changes,
+        )
+        session.commit()
     return AdminUserOut.model_validate(target)
 
 

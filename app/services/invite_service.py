@@ -1,6 +1,7 @@
 from datetime import timedelta
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -37,10 +38,11 @@ class InviteAlreadyUsedError(Exception):
 
 def normalize_email(email: str) -> str:
     cleaned = email.strip().lower()
-    if not cleaned or "@" not in cleaned:
+    if not cleaned or cleaned.count("@") != 1 or any(c.isspace() for c in cleaned):
         raise InvalidEmailError("A valid email address is required.")
     local, _, domain = cleaned.partition("@")
-    if not local or not domain or "." not in domain or " " in cleaned:
+    domain_labels = domain.split(".")
+    if not local or not domain or len(domain_labels) < 2 or any(not label for label in domain_labels):
         raise InvalidEmailError("A valid email address is required.")
     return cleaned
 
@@ -123,8 +125,13 @@ def accept_invitation(
         password_hash=hash_password(password),
         role=invite.role,
         is_active=True,
+        last_login_at=now,
     )
-    session.add(user)
-    invite.accepted_at = now
-    session.flush()
+    try:
+        with session.begin_nested():
+            session.add(user)
+            invite.accepted_at = now
+            session.flush()
+    except IntegrityError as exc:
+        raise UserAlreadyExistsError("A user with this email already exists.") from exc
     return user
