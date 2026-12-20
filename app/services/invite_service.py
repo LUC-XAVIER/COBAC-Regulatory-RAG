@@ -24,6 +24,14 @@ class UserAlreadyExistsError(Exception):
     pass
 
 
+class PendingInviteExistsError(Exception):
+    pass
+
+
+class InviteNotFoundError(Exception):
+    pass
+
+
 class InvalidInviteError(Exception):
     pass
 
@@ -33,6 +41,10 @@ class InviteExpiredError(Exception):
 
 
 class InviteAlreadyUsedError(Exception):
+    pass
+
+
+class InviteRevokedError(Exception):
     pass
 
 
@@ -66,9 +78,20 @@ def create_invitation(
     if existing is not None:
         raise UserAlreadyExistsError("A user with this email already exists.")
 
+    now = utcnow()
+    pending = session.scalar(
+        select(UserInvitation).where(
+            UserInvitation.email == normalized,
+            UserInvitation.accepted_at.is_(None),
+            UserInvitation.revoked_at.is_(None),
+            UserInvitation.expires_at > now,
+        )
+    )
+    if pending is not None:
+        raise PendingInviteExistsError("An active invitation already exists for this email.")
+
     raw_token = new_token()
     ttl_hours = expire_hours if expire_hours is not None else settings.INVITE_EXPIRE_HOURS
-    now = utcnow()
     invite = UserInvitation(
         email=normalized,
         role=role,
@@ -79,6 +102,22 @@ def create_invitation(
     session.add(invite)
     session.flush()
     return invite, raw_token
+
+
+def revoke_invitation(session: Session, invitation_id: int) -> UserInvitation:
+    """Revoke a pending invitation so its token can no longer be accepted. The caller commits."""
+    invite = session.scalar(
+        select(UserInvitation).where(UserInvitation.id == invitation_id).with_for_update()
+    )
+    if invite is None:
+        raise InviteNotFoundError("Invitation not found.")
+    if invite.accepted_at is not None:
+        raise InviteAlreadyUsedError("This invitation has already been accepted.")
+    if invite.revoked_at is not None:
+        raise InviteRevokedError("This invitation has already been revoked.")
+    invite.revoked_at = utcnow()
+    session.flush()
+    return invite
 
 
 def accept_invitation(
@@ -107,9 +146,16 @@ def accept_invitation(
     if invite.accepted_at is not None:
         raise InviteAlreadyUsedError("This invitation has already been used.")
 
+    if invite.revoked_at is not None:
+        raise InviteRevokedError("This invitation has been revoked.")
+
     now = utcnow()
     if invite.expires_at <= now:
         raise InviteExpiredError("This invitation has expired.")
+
+    inviter = session.get(User, invite.invited_by) if invite.invited_by is not None else None
+    if inviter is None or not inviter.is_active or inviter.role != ROLE_SUPERADMIN:
+        raise InviteRevokedError("This invitation is no longer valid.")
 
     existing = session.scalar(select(User).where(User.email == invite.email))
     if existing is not None:
