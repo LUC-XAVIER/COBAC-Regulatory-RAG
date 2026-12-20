@@ -273,6 +273,167 @@ class TestInviteOnboarding:
         )
         assert resp.status_code == 422
 
+    def test_duplicate_pending_invite_rejected_until_revoked_or_expired(self, client, db_session):
+        make_user(db_session, email="super@bank.cm", role="superadmin")
+        headers = csrf(login(client, "super@bank.cm"))
+
+        first = client.post(
+            "/api/v1/admin/users/invite",
+            headers=headers,
+            json={"email": "pending@bank.cm", "role": "user"},
+        )
+        assert first.status_code == 201
+        first_id = first.json()["id"]
+        first_token = first.json()["invite_token"]
+
+        # Second pending invite for the same email is rejected
+        dup = client.post(
+            "/api/v1/admin/users/invite",
+            headers=headers,
+            json={"email": "pending@bank.cm", "role": "admin"},
+        )
+        assert dup.status_code == 409
+
+        # Revoking the first invite invalidates it and allows issuing a replacement
+        rev = client.delete(f"/api/v1/admin/invitations/{first_id}", headers=headers)
+        assert rev.status_code == 200
+
+        # Accepting the revoked token fails with 410
+        assert (
+            TestClient(app)
+            .post(
+                "/api/v1/auth/accept-invite",
+                json={"token": first_token, "full_name": "Blocked User", "password": NEW_PASSWORD},
+            )
+            .status_code
+            == 410
+        )
+
+        # Audit log recorded the revocation
+        audit_row = db_session.scalar(select(AuditLog).where(AuditLog.action == "user_invitation_revoked"))
+        assert audit_row is not None
+        assert audit_row.target_id == str(first_id)
+
+        # Issuing a new invite now succeeds
+        second = client.post(
+            "/api/v1/admin/users/invite",
+            headers=headers,
+            json={"email": "pending@bank.cm", "role": "admin"},
+        )
+        assert second.status_code == 201
+
+    def test_revoke_invitation_requires_superadmin_and_returns_404_for_unknown(self, client, db_session):
+        make_user(db_session, email="admin@bank.cm", role="admin")
+        admin_headers = csrf(login(client, "admin@bank.cm"))
+        assert client.delete("/api/v1/admin/invitations/1", headers=admin_headers).status_code == 403
+
+        super_client = TestClient(app)
+        make_user(db_session, email="super@bank.cm", role="superadmin")
+        super_headers = csrf(login(super_client, "super@bank.cm"))
+        assert super_client.delete("/api/v1/admin/invitations/999999", headers=super_headers).status_code == 404
+
+    def test_invite_rejected_if_inviter_deactivated_or_demoted(self, client, db_session):
+        inviter1 = make_user(db_session, email="super1@bank.cm", role="superadmin")
+        inviter2 = make_user(db_session, email="super2@bank.cm", role="superadmin")
+
+        c1 = TestClient(app)
+        h1 = csrf(login(c1, "super1@bank.cm"))
+        tok1 = c1.post(
+            "/api/v1/admin/users/invite",
+            headers=h1,
+            json={"email": "orphan1@bank.cm", "role": "superadmin"},
+        ).json()["invite_token"]
+
+        c2 = TestClient(app)
+        h2 = csrf(login(c2, "super2@bank.cm"))
+        tok2 = c2.post(
+            "/api/v1/admin/users/invite",
+            headers=h2,
+            json={"email": "orphan2@bank.cm", "role": "admin"},
+        ).json()["invite_token"]
+
+        # Deactivate inviter1 and demote inviter2
+        inviter1.is_active = False
+        inviter2.role = "admin"
+        db_session.commit()
+
+        assert (
+            TestClient(app)
+            .post(
+                "/api/v1/auth/accept-invite",
+                json={"token": tok1, "full_name": "Orphan One", "password": NEW_PASSWORD},
+            )
+            .status_code
+            == 410
+        )
+        assert (
+            TestClient(app)
+            .post(
+                "/api/v1/auth/accept-invite",
+                json={"token": tok2, "full_name": "Orphan Two", "password": NEW_PASSWORD},
+            )
+            .status_code
+            == 410
+        )
+
+    def test_accept_invite_returns_409_if_user_created_before_acceptance(self, client, db_session):
+        make_user(db_session, email="super@bank.cm", role="superadmin")
+        headers = csrf(login(client, "super@bank.cm"))
+        tok = client.post(
+            "/api/v1/admin/users/invite",
+            headers=headers,
+            json={"email": "race@bank.cm", "role": "user"},
+        ).json()["invite_token"]
+
+        # Account created out-of-band before invite is accepted
+        make_user(db_session, email="race@bank.cm", role="user")
+
+        resp = TestClient(app).post(
+            "/api/v1/auth/accept-invite",
+            json={"token": tok, "full_name": "Race User", "password": NEW_PASSWORD},
+        )
+        assert resp.status_code == 409
+        audit_row = db_session.scalar(select(AuditLog).where(AuditLog.action == "invite_accept_failed"))
+        assert audit_row is not None
+        assert audit_row.detail == {"reason": "user_already_exists"}
+
+    def test_invite_expire_hours_bounds(self, client, db_session):
+        make_user(db_session, email="super@bank.cm", role="superadmin")
+        headers = csrf(login(client, "super@bank.cm"))
+
+        assert (
+            client.post(
+                "/api/v1/admin/users/invite",
+                headers=headers,
+                json={"email": "min@bank.cm", "role": "user", "expire_hours": 1},
+            ).status_code
+            == 201
+        )
+        assert (
+            client.post(
+                "/api/v1/admin/users/invite",
+                headers=headers,
+                json={"email": "max@bank.cm", "role": "user", "expire_hours": 168},
+            ).status_code
+            == 201
+        )
+        assert (
+            client.post(
+                "/api/v1/admin/users/invite",
+                headers=headers,
+                json={"email": "zero@bank.cm", "role": "user", "expire_hours": 0},
+            ).status_code
+            == 422
+        )
+        assert (
+            client.post(
+                "/api/v1/admin/users/invite",
+                headers=headers,
+                json={"email": "over@bank.cm", "role": "user", "expire_hours": 169},
+            ).status_code
+            == 422
+        )
+
 
 class TestSuperadminUserLifecycle:
     def test_list_users_omits_secrets_and_supports_filters(self, client, db_session):
@@ -381,10 +542,15 @@ class TestSuperadminUserLifecycle:
         assert client.get("/api/v1/auth/me").status_code == 200
 
         # Audit log recorded the deactivation
-        audit_rows = db_session.scalars(
-            select(AuditLog).where(AuditLog.target_id == str(target.id)).order_by(AuditLog.id)
-        ).all()
-        assert any(r.user_id == superadmin.id and r.action in {"user_updated", "user_deactivated"} for r in audit_rows)
+        audit_row = db_session.scalar(
+            select(AuditLog).where(
+                AuditLog.target_id == str(target.id),
+                AuditLog.action == "user_deactivated",
+            )
+        )
+        assert audit_row is not None
+        assert audit_row.user_id == superadmin.id
+        assert audit_row.detail["revoked_sessions"] == 2
 
     def test_revoke_sessions_endpoint_clears_target_sessions_and_audits(self, client, db_session):
         superadmin = make_user(db_session, email="super@bank.cm", role="superadmin")
@@ -416,3 +582,27 @@ class TestSuperadminUserLifecycle:
 
         assert client.patch("/api/v1/admin/users/999999", headers=headers, json={"is_active": False}).status_code == 404
         assert client.post("/api/v1/admin/users/999999/revoke-sessions", headers=headers).status_code == 404
+
+    def test_reactivate_and_update_full_name_and_reject_blank_name(self, client, db_session):
+        make_user(db_session, email="super@bank.cm", role="superadmin")
+        target = make_user(db_session, email="dormant@bank.cm", role="user", is_active=False)
+        headers = csrf(login(client, "super@bank.cm"))
+
+        # Blank full_name is rejected
+        blank = client.patch(
+            f"/api/v1/admin/users/{target.id}",
+            headers=headers,
+            json={"full_name": "   "},
+        )
+        assert blank.status_code == 422
+
+        # Reactivating and updating full_name succeeds
+        ok = client.patch(
+            f"/api/v1/admin/users/{target.id}",
+            headers=headers,
+            json={"is_active": True, "full_name": "Jean Reactivated"},
+        )
+        assert ok.status_code == 200
+        assert ok.json()["is_active"] is True
+        assert ok.json()["full_name"] == "Jean Reactivated"
+        assert login(TestClient(app), "dormant@bank.cm").status_code == 200

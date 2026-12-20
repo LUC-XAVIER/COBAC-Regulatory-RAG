@@ -28,6 +28,7 @@ from app.services.invite_service import (
     InvalidInviteError,
     InviteAlreadyUsedError,
     InviteExpiredError,
+    InviteRevokedError,
     UserAlreadyExistsError,
     accept_invitation,
 )
@@ -35,9 +36,9 @@ from app.services.rate_limit import RateLimiter
 
 router = APIRouter()
 
-# at most this many login attempts per minute from one address (in memory, one process)
+# at most this many attempts per minute from one address (in memory, one process)
 login_limiter = RateLimiter(limit=settings.LOGIN_RATE_LIMIT_PER_MINUTE, window_seconds=60)
-invite_limiter = RateLimiter(limit=settings.LOGIN_RATE_LIMIT_PER_MINUTE, window_seconds=60)
+invite_limiter = RateLimiter(limit=settings.INVITE_RATE_LIMIT_PER_MINUTE, window_seconds=60)
 
 GENERIC_LOGIN_ERROR = "Invalid email or password."
 
@@ -147,6 +148,10 @@ def accept_invite_endpoint(
         audit(session, "invite_accept_failed", request=request, detail={"reason": "already_used"})
         session.commit()
         raise HTTPException(status_code=410, detail="This invitation has already been used.")
+    except InviteRevokedError:
+        audit(session, "invite_accept_failed", request=request, detail={"reason": "revoked"})
+        session.commit()
+        raise HTTPException(status_code=410, detail="This invitation is no longer valid.")
     except InviteExpiredError:
         audit(session, "invite_accept_failed", request=request, detail={"reason": "expired"})
         session.commit()
@@ -156,6 +161,9 @@ def accept_invite_endpoint(
         session.commit()
         raise HTTPException(status_code=409, detail="A user with this email already exists.")
     except WeakPassword as exc:
+        session.rollback()
+        audit(session, "invite_accept_failed", request=request, detail={"reason": "weak_password"})
+        session.commit()
         raise HTTPException(status_code=422, detail="Password " + "; ".join(exc.problems) + ".")
 
     token = create_session(session, user, request)

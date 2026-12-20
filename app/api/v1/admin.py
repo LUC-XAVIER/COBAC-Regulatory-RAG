@@ -20,8 +20,13 @@ from app.services.auth_service import audit, revoke_user_sessions
 from app.services.invite_service import (
     InvalidEmailError,
     InvalidRoleError,
+    InviteAlreadyUsedError,
+    InviteNotFoundError,
+    InviteRevokedError,
+    PendingInviteExistsError,
     UserAlreadyExistsError,
     create_invitation,
+    revoke_invitation,
 )
 
 router = APIRouter()
@@ -61,6 +66,11 @@ def invite_user(
     admin: Annotated[User, Depends(require_superadmin)],
     session: Annotated[Session, Depends(get_session)],
 ):
+    """Create a single-use onboarding invite.
+
+    Returns ``invite_token`` once; until email delivery is implemented, the superadmin must
+    deliver this token to the invitee over an approved out-of-band channel.
+    """
     try:
         invite, raw_token = create_invitation(
             session,
@@ -73,7 +83,7 @@ def invite_user(
         raise HTTPException(status_code=422, detail=str(exc))
     except InvalidRoleError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
-    except UserAlreadyExistsError as exc:
+    except (UserAlreadyExistsError, PendingInviteExistsError) as exc:
         raise HTTPException(status_code=409, detail=str(exc))
 
     audit(
@@ -129,9 +139,8 @@ def update_user(
             changes["full_name"] = {"from": target.full_name, "to": cleaned_name}
             target.full_name = cleaned_name
 
-    if body.unlock:
-        if target.locked_until is not None or target.failed_login_count > 0:
-            changes["unlocked"] = True
+    if body.unlock and (target.locked_until is not None or target.failed_login_count > 0):
+        changes["unlocked"] = True
         target.locked_until = None
         target.failed_login_count = 0
 
@@ -181,3 +190,32 @@ def revoke_sessions_endpoint(
     )
     session.commit()
     return RevokeSessionsResponse(detail="Sessions revoked.", revoked_count=revoked_count)
+
+
+@router.delete("/admin/invitations/{invitation_id}")
+def revoke_invitation_endpoint(
+    invitation_id: int,
+    request: Request,
+    admin: Annotated[User, Depends(require_superadmin)],
+    session: Annotated[Session, Depends(get_session)],
+):
+    try:
+        invite = revoke_invitation(session, invitation_id)
+    except InviteNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except InviteAlreadyUsedError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    except InviteRevokedError as exc:
+        raise HTTPException(status_code=410, detail=str(exc))
+
+    audit(
+        session,
+        "user_invitation_revoked",
+        request=request,
+        user=admin,
+        target_type="user_invitation",
+        target_id=str(invite.id),
+        detail={"email": invite.email, "role": invite.role},
+    )
+    session.commit()
+    return {"detail": "Invitation revoked."}
