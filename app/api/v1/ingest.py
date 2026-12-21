@@ -9,8 +9,11 @@ from app.dependencies import get_embedding_model, get_storage
 from app.schemas.ingest import IngestResponse, Status
 from app.services.auth_service import audit
 from app.services.document_service import IngestOutcome, ingest_pdf
+from app.services.rate_limit import build_rate_limiter, rate_limit_key
 
 router = APIRouter()
+
+ingest_limiter = build_rate_limiter(limit=settings.INGEST_RATE_LIMIT_PER_HOUR, window_seconds=3600)
 
 
 # Only administrators add documents to the library.
@@ -24,6 +27,21 @@ def ingest(
     embedding_model=Depends(get_embedding_model),
     user: User = Depends(require_admin),
 ):
+    if not ingest_limiter.allow(rate_limit_key(request, user=user)):
+        audit(
+            session,
+            "ingest_rate_limited",
+            request=request,
+            user=user,
+            detail={"reason": "rate_limit_exceeded"},
+        )
+        session.commit()
+        raise HTTPException(
+            status_code=429,
+            detail="Too many ingest requests. Please try again later.",
+            headers={"Retry-After": str(ingest_limiter.window)},
+        )
+
     if not files:
         raise HTTPException(status_code=400, detail="No files provided.")
 
