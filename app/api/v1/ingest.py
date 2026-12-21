@@ -1,3 +1,5 @@
+from typing import Annotated
+
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from sqlalchemy.orm import Session
 
@@ -21,11 +23,11 @@ ingest_limiter = build_rate_limiter(limit=settings.INGEST_RATE_LIMIT_PER_HOUR, w
 @router.post("/ingest", response_model=IngestResponse)
 def ingest(
     request: Request,
-    files: list[UploadFile] = File(...),
-    session: Session = Depends(get_session),
-    storage=Depends(get_storage),
-    embedding_model=Depends(get_embedding_model),
-    user: User = Depends(require_admin),
+    files: Annotated[list[UploadFile], File(...)],
+    session: Annotated[Session, Depends(get_session)],
+    storage: Annotated[object, Depends(get_storage)],
+    embedding_model: Annotated[object, Depends(get_embedding_model)],
+    user: Annotated[User, Depends(require_admin)],
 ):
     limit_key = rate_limit_key(request, user=user)
     if not ingest_limiter.allow(limit_key):

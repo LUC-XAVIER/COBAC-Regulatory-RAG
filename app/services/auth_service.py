@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from fastapi import Request
 from sqlalchemy import delete, select
@@ -20,7 +20,7 @@ from app.db.models import AuditLog, User, UserSession
 
 
 def utcnow() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def client_ip(request: Request | None) -> str | None:
@@ -81,7 +81,7 @@ def authenticate(session: Session, email: str, password: str) -> AuthResult:
         verify_dummy(password)
         return AuthResult(None, "unknown_user")
 
-    known = dict(user_id=user.id)
+    known = {"user_id": user.id}
     now = utcnow()
 
     if user.locked_until is not None and user.locked_until > now:

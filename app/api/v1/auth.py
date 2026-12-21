@@ -89,7 +89,12 @@ def _set_cookies(response: Response, session_token: str) -> None:
 
 
 @router.post("/auth/login", response_model=UserOut)
-def login(body: LoginRequest, request: Request, response: Response, session: Session = Depends(get_session)):
+def login(
+    body: LoginRequest,
+    request: Request,
+    response: Response,
+    session: Annotated[Session, Depends(get_session)],
+):
     limit_key = rate_limit_key(request)
     if not login_limiter.allow(limit_key):
         raise HTTPException(
@@ -215,14 +220,16 @@ def totp_verify_endpoint(
 
 
 @router.get("/auth/me", response_model=UserOut)
-def me(request: Request, user: User = Depends(get_current_user)):
+def me(request: Request, user: Annotated[User, Depends(get_current_user)]):
     return _user_out(user, request.cookies[SESSION_COOKIE])
 
 
 @router.post("/auth/logout")
 def logout(
-    request: Request, response: Response,
-    user: User = Depends(get_current_user), session: Session = Depends(get_session),
+    request: Request,
+    response: Response,
+    user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[Session, Depends(get_session)],
 ):
     delete_session(session, request.cookies[SESSION_COOKIE])
     audit(session, "logout", request=request, user=user)
@@ -234,8 +241,10 @@ def logout(
 
 @router.post("/auth/change-password")
 def change_password_endpoint(
-    body: ChangePasswordRequest, request: Request,
-    user: User = Depends(get_current_user), session: Session = Depends(get_session),
+    body: ChangePasswordRequest,
+    request: Request,
+    user: Annotated[User, Depends(get_current_user)],
+    session: Annotated[Session, Depends(get_session)],
 ):
     try:
         change_password(session, user, body.current_password, body.new_password, request.cookies[SESSION_COOKIE])
