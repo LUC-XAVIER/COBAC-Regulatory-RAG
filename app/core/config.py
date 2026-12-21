@@ -36,6 +36,8 @@ class Settings(BaseSettings):
     MAX_LOGIN_ATTEMPTS: int = 5
     LOCKOUT_MINUTES: int = 15
     LOGIN_RATE_LIMIT_PER_MINUTE: int = 10
+    INVITE_RATE_LIMIT_PER_MINUTE: int = 10
+    INVITE_EXPIRE_HOURS: int = 48
     CORS_ORIGINS: list[str] = ["http://localhost:5173"]
 
     @model_validator(mode="after")
