@@ -48,6 +48,10 @@ class InviteRevokedError(Exception):
     pass
 
 
+class InviterInvalidError(Exception):
+    pass
+
+
 def normalize_email(email: str) -> str:
     cleaned = email.strip().lower()
     if not cleaned or cleaned.count("@") != 1 or any(c.isspace() for c in cleaned):
@@ -80,11 +84,15 @@ def create_invitation(
 
     now = utcnow()
     pending = session.scalar(
-        select(UserInvitation).where(
+        select(UserInvitation)
+        .join(User, UserInvitation.invited_by == User.id)
+        .where(
             UserInvitation.email == normalized,
             UserInvitation.accepted_at.is_(None),
             UserInvitation.revoked_at.is_(None),
             UserInvitation.expires_at > now,
+            User.is_active.is_(True),
+            User.role == ROLE_SUPERADMIN,
         )
     )
     if pending is not None:
@@ -155,7 +163,7 @@ def accept_invitation(
 
     inviter = session.get(User, invite.invited_by) if invite.invited_by is not None else None
     if inviter is None or not inviter.is_active or inviter.role != ROLE_SUPERADMIN:
-        raise InviteRevokedError("This invitation is no longer valid.")
+        raise InviterInvalidError("This invitation is no longer valid.")
 
     existing = session.scalar(select(User).where(User.email == invite.email))
     if existing is not None:

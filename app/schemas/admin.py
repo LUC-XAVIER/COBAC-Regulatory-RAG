@@ -4,6 +4,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 RoleLiteral = Literal["user", "admin", "superadmin"]
+InvitationStatusLiteral = Literal["pending", "accepted", "revoked", "expired"]
 
 
 class AdminUserOut(BaseModel):
@@ -50,3 +51,21 @@ class UpdateUserRequest(BaseModel):
 class RevokeSessionsResponse(BaseModel):
     detail: str
     revoked_count: int
+
+
+class AdminInvitationOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    email: str
+    role: str
+    expires_at: datetime
+    accepted_at: datetime | None
+    revoked_at: datetime | None
+    invited_by: int | None
+    created_at: datetime
+
+
+class AdminInvitationListResponse(BaseModel):
+    items: list[AdminInvitationOut]
+    total: int
