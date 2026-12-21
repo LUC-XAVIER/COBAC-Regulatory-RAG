@@ -11,9 +11,27 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
+from app.api.v1 import ask as ask_api
+from app.api.v1 import auth as auth_api
+from app.api.v1 import ingest as ingest_api
 from app.core.config import settings
 from app.db.models import Base
 from app.main import app
+
+
+@pytest.fixture(autouse=True)
+def _reset_rate_limiters():
+    auth_api.login_limiter.reset()
+    auth_api.invite_limiter.reset()
+    auth_api.totp_verify_limiter.reset()
+    ask_api.ask_limiter.reset()
+    ingest_api.ingest_limiter.reset()
+    yield
+    auth_api.login_limiter.reset()
+    auth_api.invite_limiter.reset()
+    auth_api.totp_verify_limiter.reset()
+    ask_api.ask_limiter.reset()
+    ingest_api.ingest_limiter.reset()
 
 
 @pytest.fixture
