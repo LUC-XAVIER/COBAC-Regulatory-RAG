@@ -92,19 +92,34 @@ def authenticate(session: Session, email: str, password: str) -> AuthResult:
         return AuthResult(None, "inactive", **known)
 
     if not verify_password(user.password_hash, password):
-        user.failed_login_count += 1
-        if user.failed_login_count >= settings.MAX_LOGIN_ATTEMPTS:
-            user.locked_until = now + timedelta(minutes=settings.LOCKOUT_MINUTES)
-            user.failed_login_count = 0
-            return AuthResult(None, "locked_now", **known)
-        return AuthResult(None, "bad_password", **known)
+        locked = record_failed_login_attempt(user, now)
+        return AuthResult(None, "locked_now" if locked else "bad_password", **known)
 
+    if needs_rehash(user.password_hash):  # upgrades old hashes when security settings get stronger
+        user.password_hash = hash_password(password)
+
+    if not user.totp_enabled:
+        complete_login(user, now)
+    return AuthResult(user, "ok", **known)
+
+
+def record_failed_login_attempt(user: User, now: datetime | None = None) -> bool:
+    """Increment failed login counter and apply lockout when threshold is reached."""
+    now = utcnow() if now is None else now
+    user.failed_login_count += 1
+    if user.failed_login_count >= settings.MAX_LOGIN_ATTEMPTS:
+        user.locked_until = now + timedelta(minutes=settings.LOCKOUT_MINUTES)
+        user.failed_login_count = 0
+        return True
+    return False
+
+
+def complete_login(user: User, now: datetime | None = None) -> None:
+    """Finalize login state once all authentication factors succeed."""
+    now = utcnow() if now is None else now
     user.failed_login_count = 0
     user.locked_until = None
     user.last_login_at = now
-    if needs_rehash(user.password_hash):  # upgrades old hashes when security settings get stronger
-        user.password_hash = hash_password(password)
-    return AuthResult(user, "ok", **known)
 
 
 # ---------------------------------------------------------------- sessions
@@ -160,6 +175,20 @@ def delete_session(session: Session, token: str) -> None:
     session.execute(delete(UserSession).where(UserSession.token_hash == hash_token(token)))
 
 
+def revoke_user_sessions(session: Session, user_id: int) -> int:
+    """Delete all active sessions for a user immediately. Returns number of revoked sessions."""
+    result = session.execute(delete(UserSession).where(UserSession.user_id == user_id))
+    return int(result.rowcount or 0)
+
+
+def revoke_other_sessions(session: Session, user_id: int, keep_token: str) -> int:
+    """Delete all active sessions for a user except the current one. Returns number of revoked sessions."""
+    result = session.execute(
+        delete(UserSession).where(UserSession.user_id == user_id, UserSession.token_hash != hash_token(keep_token))
+    )
+    return int(result.rowcount or 0)
+
+
 # --------------------------------------------------------- password change
 
 
@@ -181,6 +210,4 @@ def change_password(session: Session, user: User, current: str, new: str, keep_t
         raise WeakPassword(problems)
     user.password_hash = hash_password(new)
     user.password_changed_at = utcnow()
-    session.execute(
-        delete(UserSession).where(UserSession.user_id == user.id, UserSession.token_hash != hash_token(keep_token))
-    )
+    revoke_other_sessions(session, user.id, keep_token)

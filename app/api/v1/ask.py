@@ -15,10 +15,13 @@ from app.dependencies import get_rag_service
 from app.schemas.ask import AskRequest, AskResponse
 from app.services.auth_service import audit
 from app.services.rag_service import RAGService
+from app.services.rate_limit import build_rate_limiter, rate_limit_key
 
 logger = logging.getLogger("uvicorn.error")
 
 router = APIRouter()
+
+ask_limiter = build_rate_limiter(limit=settings.ASK_RATE_LIMIT_PER_MINUTE, window_seconds=60)
 
 
 def _record_audit(
@@ -54,6 +57,22 @@ def ask(
     session: Annotated[Session, Depends(get_session)],
     rag: Annotated[RAGService, Depends(get_rag_service)],
 ):
+    limit_key = rate_limit_key(request, user=user)
+    if not ask_limiter.allow(limit_key):
+        _record_audit(
+            session,
+            "ask_rate_limited",
+            request=request,
+            user=user,
+            detail={"reason": "rate_limit_exceeded"},
+            swallow_errors=True,
+        )
+        raise HTTPException(
+            status_code=429,
+            detail="Too many requests. Please try again shortly.",
+            headers={"Retry-After": str(ask_limiter.retry_after(limit_key))},
+        )
+
     question = body.question.strip()
     if not question:
         _record_audit(
