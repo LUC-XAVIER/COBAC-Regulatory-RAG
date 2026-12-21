@@ -1,7 +1,6 @@
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.auth_deps import (
@@ -29,11 +28,11 @@ from app.services.auth_service import (
     audit,
     authenticate,
     change_password,
-    client_ip,
     complete_login,
     create_session,
     delete_session,
     record_failed_login_attempt,
+    revoke_other_sessions,
 )
 from app.services.invite_service import (
     InvalidInviteError,
@@ -91,8 +90,13 @@ def _set_cookies(response: Response, session_token: str) -> None:
 
 @router.post("/auth/login", response_model=UserOut)
 def login(body: LoginRequest, request: Request, response: Response, session: Session = Depends(get_session)):
-    if not login_limiter.allow(client_ip(request) or "unknown"):
-        raise HTTPException(status_code=429, detail="Too many attempts. Please try again in a minute.")
+    limit_key = rate_limit_key(request)
+    if not login_limiter.allow(limit_key):
+        raise HTTPException(
+            status_code=429,
+            detail="Too many attempts. Please try again in a minute.",
+            headers={"Retry-After": str(login_limiter.retry_after(limit_key))},
+        )
 
     result = authenticate(session, body.email, body.password)
     if result.user is None:
@@ -153,7 +157,7 @@ def totp_setup_endpoint(
     user: Annotated[User, Depends(require_admin)],
     session: Annotated[Session, Depends(get_session)],
 ):
-    locked_user = session.scalar(select(User).where(User.id == user.id).with_for_update())
+    locked_user = session.get(User, user.id, with_for_update=True, populate_existing=True)
     if locked_user is None:
         raise HTTPException(status_code=401, detail="Not authenticated.")
     try:
@@ -173,13 +177,22 @@ def totp_verify_endpoint(
     user: Annotated[User, Depends(require_admin)],
     session: Annotated[Session, Depends(get_session)],
 ):
-    if not totp_verify_limiter.allow(rate_limit_key(request, user=user)):
+    limit_key = rate_limit_key(request, user=user)
+    if not totp_verify_limiter.allow(limit_key):
+        audit(
+            session,
+            "totp_verify_rate_limited",
+            request=request,
+            user=user,
+            detail={"reason": "rate_limit_exceeded"},
+        )
+        session.commit()
         raise HTTPException(
             status_code=429,
             detail="Too many attempts. Please try again in a minute.",
-            headers={"Retry-After": str(totp_verify_limiter.window)},
+            headers={"Retry-After": str(totp_verify_limiter.retry_after(limit_key))},
         )
-    locked_user = session.scalar(select(User).where(User.id == user.id).with_for_update())
+    locked_user = session.get(User, user.id, with_for_update=True, populate_existing=True)
     if locked_user is None:
         raise HTTPException(status_code=401, detail="Not authenticated.")
     try:
@@ -193,6 +206,9 @@ def totp_verify_endpoint(
         session.commit()
         raise HTTPException(status_code=400, detail="Invalid two-factor authentication code.")
 
+    current_token = request.cookies.get(SESSION_COOKIE)
+    if current_token:
+        revoke_other_sessions(session, locked_user.id, current_token)
     audit(session, "totp_enabled", request=request, user=locked_user)
     session.commit()
     return TotpVerifyResponse(enabled=True, recovery_codes=recovery_codes)
@@ -241,8 +257,13 @@ def accept_invite_endpoint(
     response: Response,
     session: Annotated[Session, Depends(get_session)],
 ):
-    if not invite_limiter.allow(client_ip(request) or "unknown"):
-        raise HTTPException(status_code=429, detail="Too many attempts. Please try again in a minute.")
+    limit_key = rate_limit_key(request)
+    if not invite_limiter.allow(limit_key):
+        raise HTTPException(
+            status_code=429,
+            detail="Too many attempts. Please try again in a minute.",
+            headers={"Retry-After": str(invite_limiter.retry_after(limit_key))},
+        )
 
     if not body.full_name.strip():
         raise HTTPException(status_code=422, detail="Full name is required.")

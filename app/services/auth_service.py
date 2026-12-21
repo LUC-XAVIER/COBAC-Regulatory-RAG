@@ -181,6 +181,14 @@ def revoke_user_sessions(session: Session, user_id: int) -> int:
     return int(result.rowcount or 0)
 
 
+def revoke_other_sessions(session: Session, user_id: int, keep_token: str) -> int:
+    """Delete all active sessions for a user except the current one. Returns number of revoked sessions."""
+    result = session.execute(
+        delete(UserSession).where(UserSession.user_id == user_id, UserSession.token_hash != hash_token(keep_token))
+    )
+    return int(result.rowcount or 0)
+
+
 # --------------------------------------------------------- password change
 
 
@@ -202,6 +210,4 @@ def change_password(session: Session, user: User, current: str, new: str, keep_t
         raise WeakPassword(problems)
     user.password_hash = hash_password(new)
     user.password_changed_at = utcnow()
-    session.execute(
-        delete(UserSession).where(UserSession.user_id == user.id, UserSession.token_hash != hash_token(keep_token))
-    )
+    revoke_other_sessions(session, user.id, keep_token)
