@@ -6,7 +6,7 @@ import numpy as np
 import pyotp
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from app.api.auth_deps import get_current_user, require_admin
 from app.api.v1 import ask as ask_api
@@ -156,6 +156,13 @@ class TestRateLimitInterface:
     def test_config_exposes_ask_and_ingest_rate_limit_settings(self):
         assert settings.ASK_RATE_LIMIT_PER_MINUTE > 0
         assert settings.INGEST_RATE_LIMIT_PER_HOUR > 0
+
+    def test_dynamic_retry_after_reflects_remaining_window(self):
+        limiter = build_rate_limiter(limit=1, window_seconds=60)
+        assert limiter.allow("k", now=10.0)
+        assert not limiter.allow("k", now=25.0)
+        assert limiter.retry_after("k", now=25.0) == 45
+        assert limiter.retry_after("k", now=69.2) == 1
 
 
 class TestTotpEndpointsAndLoginChallenge:
@@ -337,6 +344,68 @@ class TestTotpEndpointsAndLoginChallenge:
             select(AuditLog).where(AuditLog.action == "login_2fa_failed").order_by(AuditLog.id)
         ).all()
         assert failed_rows[-1].detail == {"reason": "locked_now"}
+
+        rate_limited_rows = db_session.scalars(
+            select(AuditLog).where(AuditLog.action == "totp_verify_rate_limited")
+        ).all()
+        assert len(rate_limited_rows) == 1
+        assert rate_limited_rows[0].user_id == admin.id
+
+    def test_enabling_2fa_revokes_other_active_sessions(self, client, db_session):
+        make_user(db_session, email="admin@bank.cm", role="admin")
+        headers = csrf_headers(login(client, "admin@bank.cm"))
+        other_device = TestClient(app)
+        assert login(other_device, "admin@bank.cm").status_code == 200
+        assert other_device.get("/api/v1/auth/me").status_code == 200
+
+        secret = client.post("/api/v1/auth/2fa/setup", headers=headers).json()["secret"]
+        verify_resp = client.post(
+            "/api/v1/auth/2fa/verify",
+            headers=headers,
+            json={"code": pyotp.TOTP(secret).now()},
+        )
+        assert verify_resp.status_code == 200
+        assert client.get("/api/v1/auth/me").status_code == 200
+        assert other_device.get("/api/v1/auth/me").status_code == 401
+
+    def test_2fa_setup_and_verify_refresh_stale_identity_map_under_for_update(self, client, db_session):
+        admin = make_user(db_session, email="admin@bank.cm", role="admin")
+        headers = csrf_headers(login(client, "admin@bank.cm"))
+        secret = client.post("/api/v1/auth/2fa/setup", headers=headers).json()["secret"]
+
+        # Simulate another transaction enabling 2FA while db_session holds a stale identity-map User
+        assert admin.totp_enabled is False
+        db_session.execute(text("UPDATE users SET totp_enabled = true WHERE id = :id"), {"id": admin.id})
+        assert admin.totp_enabled is False  # stale in-memory attribute before populate_existing=True
+
+        assert client.post("/api/v1/auth/2fa/setup", headers=headers).status_code == 409
+        assert (
+            client.post("/api/v1/auth/2fa/verify", headers=headers, json={"code": pyotp.TOTP(secret).now()}).status_code
+            == 409
+        )
+
+    def test_cors_exposes_2fa_required_and_retry_after_headers(self, client, db_session, monkeypatch):
+        make_user(db_session, email="admin@bank.cm", role="admin")
+        monkeypatch.setattr(auth_api, "login_limiter", build_rate_limiter(limit=1, window_seconds=60))
+
+        origin = {"Origin": "http://localhost:5173"}
+        resp_ok = client.post(
+            "/api/v1/auth/login",
+            json={"email": "admin@bank.cm", "password": PASSWORD},
+            headers=origin,
+        )
+        assert resp_ok.status_code == 200
+        exposed = resp_ok.headers.get("access-control-expose-headers", "")
+        assert "X-2FA-Required" in exposed
+        assert "Retry-After" in exposed
+
+        resp_limited = client.post(
+            "/api/v1/auth/login",
+            json={"email": "admin@bank.cm", "password": PASSWORD},
+            headers=origin,
+        )
+        assert resp_limited.status_code == 429
+        assert "Retry-After" in resp_limited.headers
 
 
 class TestAskAndIngestRateLimits:
