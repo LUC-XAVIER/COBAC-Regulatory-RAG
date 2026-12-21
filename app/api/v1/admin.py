@@ -1,22 +1,25 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.api.auth_deps import require_superadmin
-from app.db.models import User
+from app.db.models import User, UserInvitation
 from app.db.session import get_session
 from app.schemas.admin import (
+    AdminInvitationListResponse,
+    AdminInvitationOut,
     AdminUserListResponse,
     AdminUserOut,
+    InvitationStatusLiteral,
     InviteUserRequest,
     InviteUserResponse,
     RevokeSessionsResponse,
     RoleLiteral,
     UpdateUserRequest,
 )
-from app.services.auth_service import audit, revoke_user_sessions
+from app.services.auth_service import audit, revoke_user_sessions, utcnow
 from app.services.invite_service import (
     InvalidEmailError,
     InvalidRoleError,
@@ -192,7 +195,50 @@ def revoke_sessions_endpoint(
     return RevokeSessionsResponse(detail="Sessions revoked.", revoked_count=revoked_count)
 
 
-@router.delete("/admin/invitations/{invitation_id}")
+@router.get("/admin/invitations", response_model=AdminInvitationListResponse)
+def list_invitations(
+    _admin: Annotated[User, Depends(require_superadmin)],
+    session: Annotated[Session, Depends(get_session)],
+    status: Annotated[InvitationStatusLiteral | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+):
+    stmt = select(UserInvitation)
+    count_stmt = select(func.count()).select_from(UserInvitation)
+    now = utcnow()
+
+    if status == "pending":
+        cond = (
+            UserInvitation.accepted_at.is_(None),
+            UserInvitation.revoked_at.is_(None),
+            UserInvitation.expires_at > now,
+        )
+        stmt = stmt.where(*cond)
+        count_stmt = count_stmt.where(*cond)
+    elif status == "accepted":
+        stmt = stmt.where(UserInvitation.accepted_at.is_not(None))
+        count_stmt = count_stmt.where(UserInvitation.accepted_at.is_not(None))
+    elif status == "revoked":
+        stmt = stmt.where(UserInvitation.revoked_at.is_not(None))
+        count_stmt = count_stmt.where(UserInvitation.revoked_at.is_not(None))
+    elif status == "expired":
+        cond = (
+            UserInvitation.accepted_at.is_(None),
+            UserInvitation.revoked_at.is_(None),
+            UserInvitation.expires_at <= now,
+        )
+        stmt = stmt.where(*cond)
+        count_stmt = count_stmt.where(*cond)
+
+    total = int(session.scalar(count_stmt) or 0)
+    invites = session.scalars(stmt.order_by(UserInvitation.id.desc()).limit(limit).offset(offset)).all()
+    return AdminInvitationListResponse(
+        items=[AdminInvitationOut.model_validate(inv) for inv in invites],
+        total=total,
+    )
+
+
+@router.delete("/admin/invitations/{invitation_id}", status_code=204, response_class=Response)
 def revoke_invitation_endpoint(
     invitation_id: int,
     request: Request,
@@ -218,4 +264,4 @@ def revoke_invitation_endpoint(
         detail={"email": invite.email, "role": invite.role},
     )
     session.commit()
-    return {"detail": "Invitation revoked."}
+    return Response(status_code=204)

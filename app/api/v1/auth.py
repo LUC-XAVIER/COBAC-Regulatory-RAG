@@ -29,6 +29,7 @@ from app.services.invite_service import (
     InviteAlreadyUsedError,
     InviteExpiredError,
     InviteRevokedError,
+    InviterInvalidError,
     UserAlreadyExistsError,
     accept_invitation,
 )
@@ -150,6 +151,10 @@ def accept_invite_endpoint(
         raise HTTPException(status_code=410, detail="This invitation has already been used.")
     except InviteRevokedError:
         audit(session, "invite_accept_failed", request=request, detail={"reason": "revoked"})
+        session.commit()
+        raise HTTPException(status_code=410, detail="This invitation has been revoked.")
+    except InviterInvalidError:
+        audit(session, "invite_accept_failed", request=request, detail={"reason": "inviter_invalid"})
         session.commit()
         raise HTTPException(status_code=410, detail="This invitation is no longer valid.")
     except InviteExpiredError:

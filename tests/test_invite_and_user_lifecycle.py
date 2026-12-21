@@ -229,6 +229,13 @@ class TestInviteOnboarding:
             json={"token": raw_token, "full_name": "Retry User", "password": "short"},
         )
         assert weak.status_code == 422
+        weak_audit = db_session.scalar(
+            select(AuditLog).where(
+                AuditLog.action == "invite_accept_failed",
+                AuditLog.detail["reason"].astext == "weak_password",
+            )
+        )
+        assert weak_audit is not None
 
         # Invite can still be accepted with a strong password
         ok = TestClient(app).post(
@@ -294,9 +301,19 @@ class TestInviteOnboarding:
         )
         assert dup.status_code == 409
 
-        # Revoking the first invite invalidates it and allows issuing a replacement
+        # Listing pending invitations exposes the id without leaking token_hash
+        listed = client.get("/api/v1/admin/invitations?status=pending")
+        assert listed.status_code == 200
+        assert listed.json()["total"] == 1
+        assert listed.json()["items"][0]["id"] == first_id
+        assert "token_hash" not in listed.json()["items"][0]
+
+        # Revoking the first invite returns 204, invalidates it, and allows issuing a replacement
         rev = client.delete(f"/api/v1/admin/invitations/{first_id}", headers=headers)
-        assert rev.status_code == 200
+        assert rev.status_code == 204
+
+        # Revoking the same invitation a second time returns 410
+        assert client.delete(f"/api/v1/admin/invitations/{first_id}", headers=headers).status_code == 410
 
         # Accepting the revoked token fails with 410
         assert (
@@ -325,12 +342,32 @@ class TestInviteOnboarding:
     def test_revoke_invitation_requires_superadmin_and_returns_404_for_unknown(self, client, db_session):
         make_user(db_session, email="admin@bank.cm", role="admin")
         admin_headers = csrf(login(client, "admin@bank.cm"))
+        assert client.get("/api/v1/admin/invitations").status_code == 403
         assert client.delete("/api/v1/admin/invitations/1", headers=admin_headers).status_code == 403
 
         super_client = TestClient(app)
         make_user(db_session, email="super@bank.cm", role="superadmin")
         super_headers = csrf(login(super_client, "super@bank.cm"))
         assert super_client.delete("/api/v1/admin/invitations/999999", headers=super_headers).status_code == 404
+
+    def test_revoke_already_accepted_invitation_returns_409(self, client, db_session):
+        make_user(db_session, email="super@bank.cm", role="superadmin")
+        headers = csrf(login(client, "super@bank.cm"))
+        inv = client.post(
+            "/api/v1/admin/users/invite",
+            headers=headers,
+            json={"email": "accepted@bank.cm", "role": "user"},
+        ).json()
+        assert (
+            TestClient(app)
+            .post(
+                "/api/v1/auth/accept-invite",
+                json={"token": inv["invite_token"], "full_name": "Accepted User", "password": NEW_PASSWORD},
+            )
+            .status_code
+            == 201
+        )
+        assert client.delete(f"/api/v1/admin/invitations/{inv['id']}", headers=headers).status_code == 409
 
     def test_invite_rejected_if_inviter_deactivated_or_demoted(self, client, db_session):
         inviter1 = make_user(db_session, email="super1@bank.cm", role="superadmin")
@@ -375,6 +412,26 @@ class TestInviteOnboarding:
             .status_code
             == 410
         )
+
+        # Distinct audit reason "inviter_invalid" recorded
+        invalid_audits = db_session.scalars(
+            select(AuditLog).where(
+                AuditLog.action == "invite_accept_failed",
+                AuditLog.detail["reason"].astext == "inviter_invalid",
+            )
+        ).all()
+        assert len(invalid_audits) == 2
+
+        # Another active superadmin can re-invite orphan1 without being blocked by inviter1's dead invite
+        make_user(db_session, email="super3@bank.cm", role="superadmin")
+        c3 = TestClient(app)
+        h3 = csrf(login(c3, "super3@bank.cm"))
+        reinvite = c3.post(
+            "/api/v1/admin/users/invite",
+            headers=h3,
+            json={"email": "orphan1@bank.cm", "role": "user"},
+        )
+        assert reinvite.status_code == 201
 
     def test_accept_invite_returns_409_if_user_created_before_acceptance(self, client, db_session):
         make_user(db_session, email="super@bank.cm", role="superadmin")
