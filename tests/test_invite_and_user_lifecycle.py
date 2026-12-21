@@ -2,7 +2,7 @@ from datetime import timedelta
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from app.api.v1 import auth as auth_api
 from app.core.config import settings
@@ -663,3 +663,56 @@ class TestSuperadminUserLifecycle:
         assert ok.json()["is_active"] is True
         assert ok.json()["full_name"] == "Jean Reactivated"
         assert login(TestClient(app), "dormant@bank.cm").status_code == 200
+
+    def test_list_pending_invitations_excludes_deactivated_or_demoted_inviter(self, client, db_session):
+        super1 = make_user(db_session, email="super1@bank.cm", role="superadmin")
+        make_user(db_session, email="super2@bank.cm", role="superadmin")
+
+        c1 = TestClient(app)
+        h1 = csrf(login(c1, "super1@bank.cm"))
+        inv = c1.post(
+            "/api/v1/admin/users/invite",
+            headers=h1,
+            json={"email": "pending.user@bank.cm", "role": "user"},
+        )
+        assert inv.status_code == 201
+
+        # Deactivate super1 -> their invitation is dead (410) and must not appear in ?status=pending
+        super1.is_active = False
+        db_session.commit()
+
+        login(client, "super2@bank.cm")
+        resp = client.get("/api/v1/admin/invitations?status=pending")
+        assert resp.status_code == 200
+        assert resp.json()["total"] == 0
+        assert resp.json()["items"] == []
+
+    def test_update_user_refreshes_stale_identity_map_under_for_update(self, client, db_session):
+        make_user(db_session, email="super@bank.cm", role="superadmin")
+        target = make_user(db_session, email="locked@bank.cm", role="user")
+        headers = csrf(login(client, "super@bank.cm"))
+
+        # Simulate concurrent login failure locking the row outside the identity map
+        assert target.locked_until is None
+        db_session.execute(
+            text(
+                "UPDATE users SET failed_login_count = 5, locked_until = now() + interval '15 minutes' "
+                "WHERE id = :id"
+            ),
+            {"id": target.id},
+        )
+        assert target.locked_until is None  # stale in-memory state
+
+        resp = client.patch(
+            f"/api/v1/admin/users/{target.id}",
+            headers=headers,
+            json={"unlock": True},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["locked_until"] is None
+        db_session.refresh(target)
+        assert target.locked_until is None
+        assert target.failed_login_count == 0
+        audit_row = db_session.scalar(select(AuditLog).where(AuditLog.action == "user_updated"))
+        assert audit_row is not None
+        assert audit_row.detail.get("unlocked") is True

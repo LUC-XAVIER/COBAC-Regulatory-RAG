@@ -6,13 +6,14 @@ import numpy as np
 import pyotp
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 from sqlalchemy import select, text
 
 from app.api.auth_deps import get_current_user, require_admin
 from app.api.v1 import ask as ask_api
 from app.api.v1 import auth as auth_api
 from app.api.v1 import ingest as ingest_api
-from app.core.config import settings
+from app.core.config import Settings, settings
 from app.core.security import hash_password
 from app.db.models import AuditLog, User, UserSession
 from app.db.session import get_session
@@ -164,6 +165,38 @@ class TestRateLimitInterface:
         assert limiter.retry_after("k", now=25.0) == 45
         assert limiter.retry_after("k", now=69.2) == 1
 
+    def test_retry_after_returns_1_when_under_limit_or_expired(self):
+        limiter = build_rate_limiter(limit=2, window_seconds=60)
+        assert limiter.retry_after("empty", now=0.0) == 1
+        assert limiter.allow("k", now=10.0)
+        # Only 1 of 2 slots used -> slot is free -> must not report full window
+        assert limiter.retry_after("k", now=15.0) == 1
+        assert limiter.allow("k", now=20.0)
+        assert not limiter.allow("k", now=25.0)
+        # Oldest hit at t=10 expires at t=70; at t=71 a slot is free -> returns 1, not 9
+        assert limiter.retry_after("k", now=71.0) == 1
+
+    @pytest.mark.parametrize(
+        "field",
+        ["LOGIN_RATE_LIMIT_PER_MINUTE", "INVITE_RATE_LIMIT_PER_MINUTE", "INVITE_EXPIRE_HOURS"],
+    )
+    def test_config_rejects_non_positive_rate_limits_and_invite_expiry(self, field):
+        base = {
+            "_env_file": None,
+            "EMBEDDING_DIM": 384,
+            "EMBEDDING_MODEL": "intfloat/multilingual-e5-small",
+            "MAX_CHARS": 1800,
+            "OVERLAP_CHARS": 200,
+            "NVIDIA_API_KEY": "test-key",
+            "NVIDIA_BASE_URL": "https://example.invalid/v1",
+            "NVIDIA_MODEL": "test-model",
+            "SECRET_KEY": "a" * 32,
+            "AUDIT_HMAC_KEY": "b" * 32,
+            field: 0,
+        }
+        with pytest.raises(ValidationError, match=field):
+            Settings(**base)
+
 
 class TestTotpEndpointsAndLoginChallenge:
     def test_2fa_setup_requires_auth_csrf_and_admin_role(self, client, db_session):
@@ -303,6 +336,18 @@ class TestTotpEndpointsAndLoginChallenge:
         reused = login(fresh_2, "admin@bank.cm", recovery_code=recovery_code)
         assert reused.status_code == 401
         assert "session" not in fresh_2.cookies
+
+        # Providing both totp_code and recovery_code simultaneously is rejected (422) without consuming recovery code
+        next_recovery = verify_body["recovery_codes"][1]
+        both = login(
+            TestClient(app),
+            "admin@bank.cm",
+            totp_code=pyotp.TOTP(secret).now(),
+            recovery_code=next_recovery,
+        )
+        assert both.status_code == 422
+        db_session.refresh(admin)
+        assert len(admin.totp_recovery_codes_hash) == 7
 
         actions = [r.action for r in db_session.scalars(select(AuditLog).order_by(AuditLog.id)).all()]
         assert "login_2fa_recovery_used" in actions
