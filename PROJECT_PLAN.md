@@ -112,7 +112,7 @@ Follow this hierarchical workflow for **every** GitHub issue:
 #### Slice 1.2 — Invite-Only Onboarding, User Lifecycle, Admin TOTP 2FA & API Rate Limiting
 **Owner(s)**: `security-auth-engineer`, `api-backend-developer`, `test-qa-engineer`
 - **Files Touched**:
-  - `[new]` `migrations/versions/0006_invites_and_totp.py` — reversible migration adding `user_invitations` (hashed single-use token, email, role, expiry, `accepted_at`, `invited_by`) and encrypted TOTP columns on `users`.
+  - `[new]` `migrations/versions/0005_invites_and_totp.py` — reversible migration adding `user_invitations` (hashed single-use token, email, role, expiry, `accepted_at`, `invited_by`) and encrypted TOTP columns on `users`.
   - `[modify]` `app/db/models.py` — add `UserInvitation` model and TOTP columns on `User`.
   - `[modify]` `pyproject.toml` — add `pyotp` and `cryptography`.
   - `[new]` `app/services/invite_service.py` — invite creation, hashed token verification, expiry/single-use enforcement.
@@ -269,15 +269,15 @@ Follow this hierarchical workflow for **every** GitHub issue:
 #### Slice 4.1 — Persisted Conversation History & Multi-Turn `/ask` Wiring
 **Owner(s)**: `api-backend-developer`, `security-auth-engineer`, `test-qa-engineer`
 - **Files Touched**:
-  - `[new]` `migrations/versions/0005_conversations_and_messages.py` — reversible migration creating `conversations`, `messages` (`intent`, `rewritten_query`, `answerable`, `model_name`, `latency_ms`), and `message_citations`.
-  - `[modify]` `app/db/models.py` — add `Conversation`, `Message`, and `MessageCitation` ORM models matching migration `0005`.
+  - `[new]` `migrations/versions/0006_conversations_and_messages.py` — reversible migration creating `conversations`, `messages` (`intent`, `rewritten_query`, `answerable`, `model_name`, `latency_ms`), and `message_citations`.
+  - `[modify]` `app/db/models.py` — add `Conversation`, `Message`, and `MessageCitation` ORM models matching migration `0006`.
   - `[new]` `app/schemas/conversations.py` — conversation list/detail/rename and message/citation schemas.
   - `[new]` `app/services/conversation_service.py` — user-scoped CRUD (`create`, `list`, `get_owned`, `rename`, `archive`, `append_turn`) with strict `user_id` ownership enforcement.
   - `[new]` `app/api/v1/conversations.py` — authenticated routes (`GET/POST /api/v1/conversations`, `GET/PATCH/DELETE /api/v1/conversations/{id}`).
   - `[modify]` `app/schemas/ask.py`, `app/api/v1/ask.py`, `app/main.py` — accept optional `conversation_id`, auto-create conversation when omitted, load bounded recent turns, persist both user and assistant messages + citations + latency, return `conversation_id` and `message_id`, and register router.
   - `[new]` `tests/test_conversations.py` — DB-backed integration tests for multi-turn persistence, citation linkage, and cross-user IDOR `404`/`403` isolation.
 - **Acceptance Criteria**:
-  - Migration `0005` upgrades, downgrades to `0004`, and re-upgrades cleanly.
+  - Migration `0006` upgrades, downgrades to `0005`, and re-upgrades cleanly.
   - Every `/ask` call persists user prompt, assistant reply, intent, rewritten query, answerability, latency, and citations in PostgreSQL.
   - A `user` can never read, rename, delete, or append to another user's conversation.
 - **Verification**:
