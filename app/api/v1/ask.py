@@ -57,7 +57,8 @@ def ask(
     session: Annotated[Session, Depends(get_session)],
     rag: Annotated[RAGService, Depends(get_rag_service)],
 ):
-    if not ask_limiter.allow(rate_limit_key(request, user=user)):
+    limit_key = rate_limit_key(request, user=user)
+    if not ask_limiter.allow(limit_key):
         _record_audit(
             session,
             "ask_rate_limited",
@@ -69,7 +70,7 @@ def ask(
         raise HTTPException(
             status_code=429,
             detail="Too many requests. Please try again shortly.",
-            headers={"Retry-After": str(ask_limiter.window)},
+            headers={"Retry-After": str(ask_limiter.retry_after(limit_key))},
         )
 
     question = body.question.strip()

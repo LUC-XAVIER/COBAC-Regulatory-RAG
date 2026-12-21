@@ -27,7 +27,8 @@ def ingest(
     embedding_model=Depends(get_embedding_model),
     user: User = Depends(require_admin),
 ):
-    if not ingest_limiter.allow(rate_limit_key(request, user=user)):
+    limit_key = rate_limit_key(request, user=user)
+    if not ingest_limiter.allow(limit_key):
         audit(
             session,
             "ingest_rate_limited",
@@ -39,7 +40,7 @@ def ingest(
         raise HTTPException(
             status_code=429,
             detail="Too many ingest requests. Please try again later.",
-            headers={"Retry-After": str(ingest_limiter.window)},
+            headers={"Retry-After": str(ingest_limiter.retry_after(limit_key))},
         )
 
     if not files:

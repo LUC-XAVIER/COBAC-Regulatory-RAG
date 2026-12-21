@@ -1,3 +1,4 @@
+import math
 import threading
 import time
 from collections import deque
@@ -14,6 +15,8 @@ class RateLimiterBackend(Protocol):
     window: int
 
     def allow(self, key: str, now: float | None = None) -> bool: ...
+
+    def retry_after(self, key: str, now: float | None = None) -> int: ...
 
     def reset(self) -> None: ...
 
@@ -41,6 +44,17 @@ class InMemoryRateLimiter:
                 for k in [k for k, v in self._hits.items() if not v or v[-1] <= now - self.window]:
                     del self._hits[k]
             return True
+
+    def retry_after(self, key: str, now: float | None = None) -> int:
+        now = time.monotonic() if now is None else now
+        with self._lock:
+            hits = self._hits.get(key)
+            while hits and hits[0] <= now - self.window:
+                hits.popleft()
+            if not hits:
+                return self.window
+            remaining = hits[0] + self.window - now
+            return max(1, math.ceil(remaining))
 
     def reset(self) -> None:
         with self._lock:
