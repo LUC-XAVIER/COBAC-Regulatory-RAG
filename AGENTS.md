@@ -32,14 +32,33 @@ Refer to `PROJECT_PLAN.md` at the repository root for the full phased roadmap an
 - Keep `HF_HUB_OFFLINE=1` default at top of `app/main.py` so local embedding cache loads without Hub calls.
 - Any schema change in `app/db/models.py` MUST have a matching reversible Alembic migration in `migrations/versions/` and stay in parity with `Base.metadata`.
 
-## Git Commit Policy
+## GitHub Workflow & Commit Policy
 
-- Commit after **every completed task or vertical slice** (small or substantial) once its verification checks pass.
-- Use the format:
-  - Completed task/slice: `<type>: <concise message>` (e.g., `feat: add pre-RAG intent router`, `fix: align superadmin role constraint`)
-  - Intentionally unfinished work: `<type>: (WIP) <concise message>` (e.g., `feat: (WIP) add conversation persistence models`)
-- Allowed types: `feat`, `fix`, `refactor`, `test`, `docs`, `chore`, `perf`, `security`, `build`.
-- Before every commit, check `git status` (never stage `.env` or `data/`) and run `git grep --cached -n -E "nvapi-|sk-ant"` to ensure zero leaked secrets.
+Follow this hierarchical GitHub workflow for **every** issue:
+1. **Never push directly to `main`.** Branches and Pull Requests follow the strict issue hierarchy:
+   - **Module branch** (from `main`): `module/<module-issue>-<short-slug>` (e.g., `module/1-identity-access-security`).
+   - **Slice branch** (from its parent **Module branch**): `<type>/<slice-issue>-<short-slug>` (e.g., `fix/8-complete-superadmin-rbac`).
+   - **Sub-slice branch** (from its parent **Slice branch**): `<type>/<subslice-issue>-<short-slug>` (e.g., `feat/22-invite-onboarding`).
+   - **PR target rule**:
+     - `Sub-slice branch` → PR into its **parent Slice branch**
+     - `Slice branch` → PR into its **parent Module branch** (only after all of its sub-slices, if any, are merged into the Slice branch)
+     - `Module branch` → PR into **`main`** (only after all Slices of the Module are merged into the Module branch)
+     - **A PR targeting `main` is ONLY opened from a Module branch.** If the parent Module or Slice branch does not exist yet on `origin`, create and push it from its own parent branch first.
+2. **Fine-Grained Atomic Conventional Commits**: Do **not** bundle an entire issue or slice into a single monolithic commit. Commit incrementally after each small, self-contained logical unit (typically **1–3 tightly related files**, e.g. dependencies, config/interface, service logic, router/endpoints, tests) so every commit is reviewable and independently coherent:
+   - Completed logical unit: `<type>: <concise message>` (e.g., `build: add pyotp and cryptography dependencies`, `feat: add pre-RAG intent router`, `test: add TOTP 2FA and rate limit tests`)
+   - Intentionally unfinished work: `<type>: (WIP) <concise message>` (e.g., `feat: (WIP) add conversation persistence models`)
+   - Allowed types: `feat`, `fix`, `refactor`, `test`, `docs`, `chore`, `perf`, `security`, `build`.
+3. **Verify before pushing**: Check `git status` (never stage `.env` or `data/`), run `git grep --cached -n -E "nvapi-|sk-ant"` (zero secret matches), and run the full test suite and linter (`uv run python -m pytest -v` and `uv run python -m ruff check .`).
+4. **Open a Pull Request targeting the parent branch** (or `main` ONLY for a completed Module branch) that includes `Closes #<issue-number>` (and `Parent: #<parent-issue>` when applicable), summarizes the changes, and lists the exact verification commands/results.
+5. **Never merge the PR yourself** — notify the user when the PR is ready for review.
+6. **GitHub Issue Status & Checklist Maintenance**: Because Sub-slice and Slice PRs target non-default branches (so GitHub does not auto-close `Closes #<n>`), whenever a PR is merged (or an issue/parent issue is completed), explicitly tick all completed acceptance/checklist boxes (`- [ ]` → `- [x]`) and close the issue on GitHub (`update_issue`), and update its parent issue's checklist (ticking the child item and closing the parent issue once its own PR is merged and all children are done).
+
+## Test-Driven Development (TDD) Policy
+
+Follow strict **TDD** for every issue:
+1. **Red**: Before writing implementation code, write unit and integration tests covering the issue's acceptance criteria and edge cases, and run `uv run python -m pytest -v` to confirm the new tests fail as expected.
+2. **Green**: Implement the feature or fix until all new and existing tests pass. Never weaken or delete assertions just to make tests pass.
+3. **Refactor & Final Check**: Refactor for clarity and run the full test suite and linter one final time before pushing and opening the PR.
 
 ## Specialized Project Agents (`.agents/agents/`)
 
@@ -50,3 +69,15 @@ Delegate tasks to the appropriate specialist so work stays modular and monitorab
 - **`ui-builder`**: React/TypeScript/Vite frontend (Login, Library-first landing view, PDF viewer, Streaming Chat, Admin Console).
 - **`test-qa-engineer`**: Pytest unit/integration tests, PostgreSQL rollback fixtures, RBAC/security tests, retrieval & intent benchmarks.
 - **`code-reviewer`**: Read-only architectural, security, migration-parity, and code quality review before commits/merges.
+
+## Project Workflow Skills (`.agents/skills/`)
+
+- **`implement`**: End-to-end ticket delivery (fetch GitHub issue → create branch → `tdd` → verify → `code-reviewer` + `security-audit` → `pr-ship`).
+- **`tdd`**: Strict Red-Green-Refactor workflow for pytest (`cobac_rag_test`) and Vitest.
+- **`db-migration`**: SQLAlchemy 2.0 + Alembic + pgvector migration parity and forward/rollback verification.
+- **`security-audit`**: Banking RBAC, CSRF, IDOR, upload, immutable `audit_log`, secret-scan, and prompt-injection review.
+- **`rag-eval`**: Chunk inspection, E5 512-token ceiling check, hybrid retrieval recall, and intent/refusal benchmarking.
+- **`pr-ship`**: Conventional Commits, secret hygiene, branch push, and PR creation with `Closes #<n>` (never push to `main`, never self-merge).
+- **`pr-reviewer`**: Read-only GitHub PR audit via `gh pr view`/`gh pr diff`, categorized draft review in chat, and confirmation-gated posting via `gh pr review`.
+- **`pr-address-comments`**: Checks out a PR branch, fetches all general and inline review comments, plans fixes, resolves them via TDD, pushes Conventional Commits, and posts a summary via `gh pr comment`.
+- **`frontend-feature`**: React/TypeScript/Vite cookie/CSRF UI development and verification in `frontend/`.
