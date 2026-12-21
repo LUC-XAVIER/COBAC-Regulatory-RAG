@@ -1,11 +1,26 @@
 import threading
 import time
 from collections import deque
+from typing import Protocol, runtime_checkable
+
+from fastapi import Request
 
 
-class RateLimiter:
+@runtime_checkable
+class RateLimiterBackend(Protocol):
+    """Redis-ready interface for sliding-window rate limiters."""
+
+    limit: int
+    window: int
+
+    def allow(self, key: str, now: float | None = None) -> bool: ...
+
+    def reset(self) -> None: ...
+
+
+class InMemoryRateLimiter:
     """Sliding-window limiter kept in memory. Fine for one server process; with several
-    processes or servers it needs a shared store such as Redis."""
+    processes or servers swap in a Redis-backed RateLimiterBackend implementation."""
 
     def __init__(self, limit: int, window_seconds: int):
         self.limit = limit
@@ -30,3 +45,26 @@ class RateLimiter:
     def reset(self) -> None:
         with self._lock:
             self._hits.clear()
+
+
+# Backwards-compatible alias for existing callers
+RateLimiter = InMemoryRateLimiter
+
+
+def build_rate_limiter(
+    limit: int,
+    window_seconds: int,
+    backend: str = "memory",
+) -> RateLimiterBackend:
+    """Factory that returns a RateLimiterBackend. Swap backend='redis' when scaling horizontally."""
+    if backend == "memory":
+        return InMemoryRateLimiter(limit=limit, window_seconds=window_seconds)
+    raise ValueError(f"Unsupported rate limiter backend: {backend!r}")
+
+
+def rate_limit_key(request: Request | None, *, user=None) -> str:
+    """Derive a stable per-user quota key when authenticated, or per-IP key otherwise."""
+    if user is not None:
+        return f"user:{user.id}"
+    ip = request.client.host if request is not None and request.client else "unknown"
+    return f"ip:{ip}"
