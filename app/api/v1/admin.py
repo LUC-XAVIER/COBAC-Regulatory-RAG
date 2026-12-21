@@ -5,7 +5,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.api.auth_deps import require_superadmin
-from app.db.models import User, UserInvitation
+from app.db.models import ROLE_SUPERADMIN, User, UserInvitation
 from app.db.session import get_session
 from app.schemas.admin import (
     AdminInvitationListResponse,
@@ -116,7 +116,7 @@ def update_user(
     admin: Annotated[User, Depends(require_superadmin)],
     session: Annotated[Session, Depends(get_session)],
 ):
-    target = session.get(User, user_id)
+    target = session.get(User, user_id, with_for_update=True, populate_existing=True)
     if target is None:
         raise HTTPException(status_code=404, detail="User not found.")
 
@@ -177,7 +177,7 @@ def revoke_sessions_endpoint(
     admin: Annotated[User, Depends(require_superadmin)],
     session: Annotated[Session, Depends(get_session)],
 ):
-    target = session.get(User, user_id)
+    target = session.get(User, user_id, with_for_update=True, populate_existing=True)
     if target is None:
         raise HTTPException(status_code=404, detail="User not found.")
 
@@ -212,9 +212,11 @@ def list_invitations(
             UserInvitation.accepted_at.is_(None),
             UserInvitation.revoked_at.is_(None),
             UserInvitation.expires_at > now,
+            User.is_active.is_(True),
+            User.role == ROLE_SUPERADMIN,
         )
-        stmt = stmt.where(*cond)
-        count_stmt = count_stmt.where(*cond)
+        stmt = stmt.join(User, UserInvitation.invited_by == User.id).where(*cond)
+        count_stmt = count_stmt.join(User, UserInvitation.invited_by == User.id).where(*cond)
     elif status == "accepted":
         stmt = stmt.where(UserInvitation.accepted_at.is_not(None))
         count_stmt = count_stmt.where(UserInvitation.accepted_at.is_not(None))
