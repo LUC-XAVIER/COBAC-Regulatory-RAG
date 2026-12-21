@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api.v1 import ask, auth, ingest
+from app.api.v1 import admin, ask, auth, ingest
 from app.core.config import settings
 from app.dependencies import get_embedding_model
 
@@ -38,6 +38,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
     allow_headers=["Content-Type", "X-CSRF-Token"],
+    expose_headers=["X-2FA-Required", "Retry-After"],
 )
 
 
@@ -52,6 +53,7 @@ async def security_headers(request: Request, call_next):
 
 
 app.include_router(auth.router, prefix="/api/v1", tags=["Auth"])
+app.include_router(admin.router, prefix="/api/v1", tags=["Admin"])
 app.include_router(ingest.router, prefix="/api/v1", tags=["Ingest"])
 app.include_router(ask.router, prefix="/api/v1", tags=["Ask"])
 

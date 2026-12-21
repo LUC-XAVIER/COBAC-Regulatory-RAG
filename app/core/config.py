@@ -1,6 +1,7 @@
 from pathlib import Path
+
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from pydantic import Field
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 
@@ -28,13 +29,24 @@ class Settings(BaseSettings):
     DATABASE_URL: str | None = None
 
     SECRET_KEY: str = Field(min_length=32)
+    AUDIT_HMAC_KEY: str = Field(min_length=32)
     COOKIE_SECURE: bool = True
     SESSION_IDLE_MINUTES: int = 30
     SESSION_MAX_HOURS: int = 12
     MAX_LOGIN_ATTEMPTS: int = 5
     LOCKOUT_MINUTES: int = 15
-    LOGIN_RATE_LIMIT_PER_MINUTE: int = 10
+    LOGIN_RATE_LIMIT_PER_MINUTE: int = Field(default=10, ge=1)
+    INVITE_RATE_LIMIT_PER_MINUTE: int = Field(default=10, ge=1)
+    ASK_RATE_LIMIT_PER_MINUTE: int = Field(default=20, ge=1)
+    INGEST_RATE_LIMIT_PER_HOUR: int = Field(default=10, ge=1)
+    INVITE_EXPIRE_HOURS: int = Field(default=48, ge=1)
     CORS_ORIGINS: list[str] = ["http://localhost:5173"]
-    
+
+    @model_validator(mode="after")
+    def _distinct_audit_hmac_key(self) -> "Settings":
+        if self.AUDIT_HMAC_KEY == self.SECRET_KEY:
+            raise ValueError("AUDIT_HMAC_KEY must be distinct from SECRET_KEY")
+        return self
+
 
 settings = Settings()

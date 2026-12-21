@@ -1,8 +1,9 @@
 """Create an account from the command line (the first administrator, or any user while the
 invitation screens do not exist yet).
 
-  uv run python create_user.py --role admin --email you@bank.cm --name "Your Name"
-  uv run python create_user.py --role user  --email colleague@bank.cm --name "Colleague Name"
+  uv run python create_user.py --role superadmin --email root@bank.cm --name "Super Admin"
+  uv run python create_user.py --role admin      --email you@bank.cm  --name "Your Name"
+  uv run python create_user.py --role user       --email colleague@bank.cm --name "Colleague Name"
 
 The password is typed at a hidden prompt, so it never appears on screen or in the shell history.
 """
@@ -15,12 +16,12 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.security import hash_password, password_problems
-from app.db.models import User
+from app.db.models import ROLE_ADMIN, ROLE_SUPERADMIN, ROLE_USER, User
 from app.db.session import get_engine
 from app.services.auth_service import audit
 
 parser = argparse.ArgumentParser()
-parser.add_argument("--role", required=True, choices=["user", "admin"])
+parser.add_argument("--role", required=True, choices=[ROLE_USER, ROLE_ADMIN, ROLE_SUPERADMIN])
 parser.add_argument("--email", required=True)
 parser.add_argument("--name", required=True)
 args = parser.parse_args()
