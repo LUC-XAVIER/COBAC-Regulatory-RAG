@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class LoginRequest(BaseModel):
@@ -6,6 +6,14 @@ class LoginRequest(BaseModel):
     password: str = Field(max_length=1024)
     totp_code: str | None = Field(default=None, max_length=16)
     recovery_code: str | None = Field(default=None, max_length=32)
+
+    @model_validator(mode="after")
+    def _exclusive_second_factor(self) -> "LoginRequest":
+        has_totp = bool(self.totp_code and self.totp_code.strip())
+        has_recovery = bool(self.recovery_code and self.recovery_code.strip())
+        if has_totp and has_recovery:
+            raise ValueError("Provide either totp_code or recovery_code, not both.")
+        return self
 
 
 class ChangePasswordRequest(BaseModel):

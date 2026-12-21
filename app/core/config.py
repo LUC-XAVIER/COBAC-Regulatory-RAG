@@ -35,11 +35,11 @@ class Settings(BaseSettings):
     SESSION_MAX_HOURS: int = 12
     MAX_LOGIN_ATTEMPTS: int = 5
     LOCKOUT_MINUTES: int = 15
-    LOGIN_RATE_LIMIT_PER_MINUTE: int = 10
-    INVITE_RATE_LIMIT_PER_MINUTE: int = 10
+    LOGIN_RATE_LIMIT_PER_MINUTE: int = Field(default=10, ge=1)
+    INVITE_RATE_LIMIT_PER_MINUTE: int = Field(default=10, ge=1)
     ASK_RATE_LIMIT_PER_MINUTE: int = Field(default=20, ge=1)
     INGEST_RATE_LIMIT_PER_HOUR: int = Field(default=10, ge=1)
-    INVITE_EXPIRE_HOURS: int = 48
+    INVITE_EXPIRE_HOURS: int = Field(default=48, ge=1)
     CORS_ORIGINS: list[str] = ["http://localhost:5173"]
 
     @model_validator(mode="after")

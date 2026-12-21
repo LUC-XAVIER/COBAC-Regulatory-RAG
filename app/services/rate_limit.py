@@ -51,8 +51,8 @@ class InMemoryRateLimiter:
             hits = self._hits.get(key)
             while hits and hits[0] <= now - self.window:
                 hits.popleft()
-            if not hits:
-                return self.window
+            if not hits or len(hits) < self.limit:
+                return 1
             remaining = hits[0] + self.window - now
             return max(1, math.ceil(remaining))
 
