@@ -1,3 +1,4 @@
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Protocol
 
@@ -8,6 +9,8 @@ class Storage(Protocol):
 
     def save(self, key: str, data: bytes) -> None: ...
     def read(self, key: str) -> bytes: ...
+    def size(self, key: str) -> int: ...
+    def iter_chunks(self, key: str, chunk_size: int = 65536) -> Iterator[bytes]: ...
     def delete(self, key: str) -> None: ...
     def exists(self, key: str) -> bool: ...
 
@@ -29,6 +32,15 @@ class LocalStorage:
 
     def read(self, key: str) -> bytes:
         return self._path(key).read_bytes()
+
+    def size(self, key: str) -> int:
+        return self._path(key).stat().st_size
+
+    def iter_chunks(self, key: str, chunk_size: int = 65536) -> Iterator[bytes]:
+        path = self._path(key)
+        with path.open("rb") as fh:
+            while chunk := fh.read(chunk_size):
+                yield chunk
 
     def delete(self, key: str) -> None:
         self._path(key).unlink(missing_ok=True)
