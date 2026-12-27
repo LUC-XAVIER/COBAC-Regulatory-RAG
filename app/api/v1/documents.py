@@ -1,10 +1,11 @@
-import io
+import logging
 import re
 from typing import Annotated
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.api.auth_deps import get_current_user, require_admin
@@ -23,16 +24,16 @@ from app.services.auth_service import audit
 from app.services.document_service import (
     DocumentFileNotFoundError,
     DocumentNotFoundError,
-    DocumentStorageDeleteError,
     InvalidDocumentUpdateError,
     delete_document,
     get_document_detail,
-    get_document_file,
     list_documents,
+    open_document_stream,
     update_document_metadata,
 )
 from app.services.storage import Storage
 
+logger = logging.getLogger("uvicorn.error")
 router = APIRouter()
 
 
@@ -93,7 +94,7 @@ def get_document_detail_endpoint(
     try:
         doc, chunk_count, outline = get_document_detail(session, document_id)
     except DocumentNotFoundError:
-        raise HTTPException(status_code=404, detail="Document not found.")
+        raise HTTPException(status_code=404, detail="Document not found.") from None
 
     summary = DocumentSummary.model_validate(doc)
     return DocumentDetail(
@@ -111,10 +112,11 @@ def stream_document_file_endpoint(
     session: Annotated[Session, Depends(get_session)],
     storage: Annotated[Storage, Depends(get_storage)],
 ):
+    # TODO(Module 6): Add HTTP Range support for incremental PDF.js loading on large documents.
     try:
-        doc, pdf_bytes = get_document_file(session, storage, document_id)
+        doc, size_bytes, chunk_iter = open_document_stream(session, storage, document_id)
     except (DocumentNotFoundError, DocumentFileNotFoundError):
-        raise HTTPException(status_code=404, detail="Document file not found.")
+        raise HTTPException(status_code=404, detail="Document file not found.") from None
 
     audit(
         session,
@@ -128,11 +130,12 @@ def stream_document_file_endpoint(
     session.commit()
 
     return StreamingResponse(
-        io.BytesIO(pdf_bytes),
+        chunk_iter,
         media_type="application/pdf",
         headers={
             "Content-Disposition": _content_disposition_inline(doc.filename),
-            "Content-Length": str(len(pdf_bytes)),
+            "Content-Length": str(size_bytes),
+            "Cache-Control": "private, no-store",
         },
     )
 
@@ -149,9 +152,9 @@ def update_document_endpoint(
     try:
         doc, changes = update_document_metadata(session, document_id, updates)
     except DocumentNotFoundError:
-        raise HTTPException(status_code=404, detail="Document not found.")
+        raise HTTPException(status_code=404, detail="Document not found.") from None
     except InvalidDocumentUpdateError as exc:
-        raise HTTPException(status_code=422, detail=str(exc))
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     if changes:
         audit(
@@ -176,22 +179,35 @@ def delete_document_endpoint(
     session: Annotated[Session, Depends(get_session)],
     storage: Annotated[Storage, Depends(get_storage)],
 ):
-    def _record_audit(doc_id: int, filename: str, title: str) -> None:
-        audit(
-            session,
-            "document_deleted",
-            request=request,
-            user=admin,
-            target_type="document",
-            target_id=str(doc_id),
-            detail={"filename": filename, "title": title},
-        )
-
     try:
-        delete_document(session, storage, document_id, on_before_storage_delete=_record_audit)
+        deleted = delete_document(session, document_id)
     except DocumentNotFoundError:
-        raise HTTPException(status_code=404, detail="Document not found.")
-    except DocumentStorageDeleteError:
-        raise HTTPException(status_code=500, detail="Could not delete document file.")
+        raise HTTPException(status_code=404, detail="Document not found.") from None
+
+    audit(
+        session,
+        "document_deleted",
+        request=request,
+        user=admin,
+        target_type="document",
+        target_id=str(deleted.id),
+        detail={"filename": deleted.filename, "title": deleted.title},
+    )
+    try:
+        session.commit()
+    except SQLAlchemyError:
+        session.rollback()
+        logger.exception("Database commit failed while deleting document %s", deleted.id)
+        raise HTTPException(status_code=500, detail="Could not delete document.") from None
+
+    # Best-effort blob removal after DB commit so a failed commit never orphans live citations.
+    try:
+        storage.delete(deleted.storage_key)
+    except Exception:
+        logger.warning(
+            "Document %s deleted from database, but orphaned PDF blob cleanup failed",
+            deleted.id,
+            exc_info=True,
+        )
 
     return Response(status_code=204)

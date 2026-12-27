@@ -25,7 +25,7 @@ class DocumentSummary(BaseModel):
     issuer: str | None
     reference: str | None
     published_on: date | None
-    status: str
+    status: DocumentStatusLiteral
     language: str
     page_count: int
     created_at: datetime

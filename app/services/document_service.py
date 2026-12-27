@@ -2,11 +2,12 @@ import hashlib
 import logging
 import re
 import tempfile
-from collections.abc import Callable
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import date
 from enum import Enum
 from pathlib import Path
+from typing import get_args
 
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
@@ -14,13 +15,14 @@ from sqlalchemy.orm import Session
 
 from app.db.models import Chunk as ChunkRow
 from app.db.models import Document
+from app.schemas.documents import DocumentStatusLiteral
 from app.services.chunking import chunk_pages
 from app.services.loader import extract_pages
 from app.services.storage import Storage
 
 logger = logging.getLogger("uvicorn.error")
 
-VALID_DOCUMENT_STATUSES = {"in_force", "amended", "abrogated", "unknown"}
+VALID_DOCUMENT_STATUSES = set(get_args(DocumentStatusLiteral))
 
 
 class DocumentNotFoundError(Exception):
@@ -35,8 +37,12 @@ class InvalidDocumentUpdateError(Exception):
     pass
 
 
-class DocumentStorageDeleteError(Exception):
-    pass
+@dataclass(frozen=True)
+class DeletedDocument:
+    id: int
+    filename: str
+    title: str
+    storage_key: str
 
 
 class IngestOutcome(str, Enum):
@@ -211,8 +217,10 @@ def get_document_detail(session: Session, document_id: int) -> tuple[Document, i
     return doc, len(rows), outline
 
 
-def get_document_file(session: Session, storage: Storage, document_id: int) -> tuple[Document, bytes]:
-    """Load the original PDF bytes for a document without exposing storage paths."""
+def open_document_stream(
+    session: Session, storage: Storage, document_id: int
+) -> tuple[Document, int, Iterator[bytes]]:
+    """Open a chunked byte stream for a document's PDF without buffering it in memory."""
     doc = session.get(Document, document_id)
     if doc is None:
         raise DocumentNotFoundError("Document not found.")
@@ -221,11 +229,11 @@ def get_document_file(session: Session, storage: Storage, document_id: int) -> t
         raise DocumentFileNotFoundError("Document file not found.")
 
     try:
-        data = storage.read(doc.storage_key)
+        size_bytes = storage.size(doc.storage_key)
     except FileNotFoundError as exc:
         raise DocumentFileNotFoundError("Document file not found.") from exc
 
-    return doc, data
+    return doc, size_bytes, storage.iter_chunks(doc.storage_key)
 
 
 def _serialize_change_value(value):
@@ -293,35 +301,18 @@ def update_document_metadata(session: Session, document_id: int, updates: dict) 
     return doc, changes
 
 
-def delete_document(
-    session: Session,
-    storage: Storage,
-    document_id: int,
-    *,
-    on_before_storage_delete: Callable[[int, str, str], None] | None = None,
-) -> tuple[int, str, str]:
-    """Atomically delete a document row (cascading chunks), queue audit callback, and remove
-    the PDF object from storage. Rolls back DB deletion if storage deletion fails."""
+def delete_document(session: Session, document_id: int) -> DeletedDocument:
+    """Lock and stage deletion of a document row (cascading chunks). The caller commits the
+    transaction before performing best-effort blob cleanup in storage."""
     doc = session.get(Document, document_id, with_for_update=True, populate_existing=True)
     if doc is None:
         raise DocumentNotFoundError("Document not found.")
 
-    doc_id = doc.id
-    filename = doc.filename
-    title = doc.title
-    storage_key = doc.storage_key
-
+    deleted = DeletedDocument(
+        id=doc.id,
+        filename=doc.filename,
+        title=doc.title,
+        storage_key=doc.storage_key,
+    )
     session.delete(doc)
-    if on_before_storage_delete is not None:
-        on_before_storage_delete(doc_id, filename, title)
-    session.flush()
-
-    try:
-        storage.delete(storage_key)
-    except Exception as exc:
-        logger.exception("Failed to delete stored file for document %s", doc_id)
-        session.rollback()
-        raise DocumentStorageDeleteError("Could not delete document file.") from exc
-
-    session.commit()
-    return doc_id, filename, title
+    return deleted
