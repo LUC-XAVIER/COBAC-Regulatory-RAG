@@ -1,32 +1,135 @@
+import os
 import re
 from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
 from typing import NamedTuple
 
-from app.services.loader import PageText
+from transformers import AutoTokenizer
+
 from app.core.config import settings
+from app.services.loader import PageText
 
-from pathlib import Path
-
-LABEL_RE = re.compile(r"^(?:Article|ARTICLE|Art\.)\s+[^\s:.\-–—(]+(?:\s*(?:bis|ter|quater))?")
 PREAMBLE_HEADING = "Préambule et textes visés"
-
+SIGNATURE_HEADING = "Signature et adoption"
+E5_HARD_TOKEN_LIMIT = 512
+MIN_TOKEN_LIMIT = 16
 
 # A real article heading: "Article 7", "Article 7 :", "Article 7 -", "Article 7 (nouveau)",
-# "Art. 7.", "ARTICLE PREMIER", "Article 7 bis -". The number must be followed by the end
-# of the line or by punctuation, so in-text references such as "Article 12 du présent
-# règlement" or "Article 12, alinéa 2" are NOT treated as headings.
+# "Art. 7.", "ARTICLE PREMIER", "Article Ier", "Article unique", "Article 7 bis -".
+# The number must be followed by end-of-line or punctuation so in-text references such as
+# "Article 12 du présent règlement" or "Article 12, alinéa 2" are NOT treated as headings.
 ARTICLE_RE = re.compile(
     r"^(?:Article|ARTICLE|Art\.)\s+"
-    r"(?:\d+|premier|Premier|PREMIER|1er|[IVXLC]+)"
+    r"(?:\d+|premier|Premier|PREMIER|1er|Ier|unique|Unique|UNIQUE|[IVXLC]+)"
     r"(?:\s*(?:bis|ter|quater))?"
     r"\s*(?:$|[:.\-–—(])"
 )
+
+# Structural hierarchy headings in French COBAC/CEMAC/BEAC texts (ordered by nesting level).
+HIERARCHY_PATTERNS: tuple[tuple[int, re.Pattern[str]], ...] = (
+    (
+        1,
+        re.compile(
+            r"^(?:TITRE|Titre)\s+"
+            r"(?:\d+|premier|Premier|PREMIER|1er|Ier|unique|Unique|UNIQUE|[IVXLC]+)"
+            r"\s*(?:$|[:.\-–—])"
+        ),
+    ),
+    (
+        2,
+        re.compile(
+            r"^(?:CHAPITRE|Chapitre)\s+"
+            r"(?:\d+|premier|Premier|PREMIER|1er|Ier|unique|Unique|UNIQUE|[IVXLC]+)"
+            r"\s*(?:$|[:.\-–—])"
+        ),
+    ),
+    (
+        3,
+        re.compile(
+            r"^(?:SECTION|Section)\s+"
+            r"(?:\d+|première|Première|PREMIERE|PREMIÈRE|1ère|1ere|Ière|unique|Unique|UNIQUE|[IVXLC]+)"
+            r"\s*(?:$|[:.\-–—])"
+        ),
+    ),
+    (
+        4,
+        re.compile(
+            r"^(?:SOUS-SECTION|Sous-section|Sous-Section)\s+"
+            r"(?:\d+|première|Première|PREMIERE|PREMIÈRE|1ère|1ere|Ière|unique|Unique|UNIQUE|[IVXLC]+)"
+            r"\s*(?:$|[:.\-–—])"
+        ),
+    ),
+)
+
+# Standalone hierarchy heading without inline subtitle (e.g. "TITRE II" followed by "SANCTIONS" on next line).
+STANDALONE_HIERARCHY_RE = re.compile(
+    r"^(?:TITRE|Titre|CHAPITRE|Chapitre|SECTION|Section|SOUS-SECTION|Sous-section|Sous-Section)\s+"
+    r"(?:\d+|premier|Premier|PREMIER|première|Première|PREMIERE|PREMIÈRE|1er|1ère|1ere|Ier|Ière|"
+    r"unique|Unique|UNIQUE|[IVXLC]+)\s*$"
+)
+
+# Top-level Roman numeral sections used in non-article circulars/decisions (e.g. "I. Objet").
+# Explicitly bounded to I..XX so legal abbreviations like "L. 511-1" or "C. civ." do not match.
+ROMAN_SECTION_RE = re.compile(
+    r"^(?:XX|XIX|XVIII|XVII|XVI|XV|XIV|XIII|XII|XI|X|IX|VIII|VII|VI|V|IV|III|II|I)\s*[.\-–—:]\s+\S+"
+)
+
+# Annex headings that may follow a closing signature block.
+ANNEXE_RE = re.compile(
+    r"^(?:ANNEXE|Annexe)(?:\s+(?:\d+|[IVXLC]+|unique|Unique|UNIQUE))?\s*(?:$|[:.\-–—])"
+)
+
+# Closing signature/adoption markers at the end of a regulatory text.
+SIGNATURE_RE = re.compile(
+    r"^(?:Fait\s+à\s+\S|Ainsi\s+délibéré|Pour\s+la\s+Commission\s+Bancaire|"
+    r"Pour\s+le\s+Conseil(?:\s+des\s+Ministres)?\s*(?:$|,)|(?:Ont\s+signé|Signé)\s*(?:$|:))",
+    re.IGNORECASE,
+)
+
+# Preferred sub-item split boundaries inside long articles (e.g. "1.", "2)", "1°", "a)", "- ").
+SUBITEM_RE = re.compile(
+    r"^(?:\d+\s*[.)°]\s+|[a-zA-Z]\s*[.)]\s+|[ivxlcdm]+\s*[.)]\s+|[-•–—]\s+)"
+)
+
 PAGE_NUMBER_RE = re.compile(r"^(?:page\s*)?\d+(?:\s*(?:/|sur)\s*\d+)?$", re.IGNORECASE)
 
 PAGE_IN_LINE_RE = re.compile(
     r"\b(?:page|p\.)\s*\d+(?:\s*(?:/|sur|of)\s*\d+)?|\b\d+\s*(?:/|sur)\s*\d+\b",
     re.IGNORECASE,
 )
+
+SENTENCE_SPLIT_RE = re.compile(r"(?<=[.;!?])\s+")
+
+
+@lru_cache(maxsize=1)
+def _get_tokenizer():
+    os.environ.setdefault("HF_HUB_OFFLINE", "1")
+    return AutoTokenizer.from_pretrained(settings.EMBEDDING_MODEL, local_files_only=True)
+
+
+def count_tokens(text: str) -> int:
+    """Count exact E5 tokens for a passage chunk including the 'passage: ' prefix and special tokens."""
+    tokenizer = _get_tokenizer()
+    encoded = tokenizer(
+        f"passage: {text}",
+        add_special_tokens=True,
+        truncation=False,
+        verbose=False,
+    )
+    return len(encoded["input_ids"])
+
+
+def _count_raw_tokens(text: str) -> int:
+    """Count raw E5 tokens without 'passage: ' prefix or special tokens (used for overlap sizing)."""
+    tokenizer = _get_tokenizer()
+    encoded = tokenizer(
+        text,
+        add_special_tokens=False,
+        truncation=False,
+        verbose=False,
+    )
+    return len(encoded["input_ids"])
 
 
 @dataclass
@@ -35,7 +138,7 @@ class Chunk:
     source: str
     page: int                    # first page of the chunk
     page_end: int | None = None  # last page, when the chunk spans several pages
-    heading: str = ""            # e.g. "Article 7 : Capital minimum"
+    heading: str = ""            # e.g. "TITRE I : ... > Article 7 : Capital minimum"
     doc_title: str = ""
 
     @property
@@ -44,12 +147,6 @@ class Chunk:
             return f"{self.page}-{self.page_end}"
         return str(self.page)
 
-    @property
-    def embedding_text(self) -> str:
-        m = LABEL_RE.match(self.heading)
-        label = m.group(0) if m else self.heading
-        header = " — ".join(part for part in (self.doc_title, label) if part)
-        return f"{header}\n{self.text}" if header else self.text
 
 def _title_from_source(source: str) -> str:
     return Path(source).stem.replace("_", " ")
@@ -61,26 +158,64 @@ class Line(NamedTuple):
     source: str
 
 
-def chunk_pages(pages: list[PageText]) -> list[Chunk]:
-    """One chunk per article, even when the article runs over several pages.
-    Articles longer than MAX_CHARS are split, and each part repeats the heading.
-    Text with no article headings (preamble, other document types) is split by size."""
+class _Unit(NamedTuple):
+    heading: str       # full heading stored on Chunk.heading (including hierarchy breadcrumb)
+    unit_label: str    # local unit heading (e.g. "Article 7 : Capital"), empty for headingless units
+    breadcrumb: str    # parent hierarchy path (e.g. "TITRE I : ... > CHAPITRE 1 : ...")
+    lines: list[Line]
+
+
+def _hierarchy_level(text: str) -> int | None:
+    for level, pattern in HIERARCHY_PATTERNS:
+        if pattern.match(text):
+            return level
+    return None
+
+
+def _is_structural_line(text: str) -> bool:
+    return bool(
+        ARTICLE_RE.match(text)
+        or _hierarchy_level(text) is not None
+        or ANNEXE_RE.match(text)
+    )
+
+
+def chunk_pages(
+    pages: list[PageText],
+    *,
+    max_tokens: int | None = None,
+    overlap_tokens: int | None = None,
+) -> list[Chunk]:
+    """Chunk extracted PDF pages into semantically coherent, E5-token-bounded chunks.
+
+    - Preserves TITRE / CHAPITRE / SECTION / SOUS-SECTION hierarchy context.
+    - Keeps each Article together (even across pages), splitting long articles at
+      numbered sub-item boundaries while staying strictly under 512 E5 tokens.
+    - Supports non-article circulars/decisions via hierarchy and Roman-numeral headings.
+    - Isolates closing signature blocks from the final article.
+    """
+    raw_limit = max_tokens if max_tokens is not None else settings.MAX_TOKENS
+    if raw_limit < MIN_TOKEN_LIMIT:
+        raise ValueError(f"max_tokens must be at least {MIN_TOKEN_LIMIT}")
+    token_limit = min(raw_limit, E5_HARD_TOKEN_LIMIT - 1)
+
+    raw_overlap = overlap_tokens if overlap_tokens is not None else settings.OVERLAP_TOKENS
+    overlap = min(max(0, raw_overlap), token_limit - 1)
 
     chunks: list[Chunk] = []
-    for heading, unit in _split_into_units(_clean_lines(pages)):
-        chunks.extend(_pack(heading, unit))
+    for unit in _split_into_units(_clean_lines(pages)):
+        chunks.extend(_pack(unit, max_tokens=token_limit, overlap_tokens=overlap))
     return chunks
 
 
 def _clean_lines(pages: list[PageText]) -> list[Line]:
     """Flatten all pages into lines, dropping page numbers and repeated headers/footers."""
-
-    per_page = [[l.strip() for l in p.text.splitlines() if l.strip()] for p in pages]
+    per_page = [[line.strip() for line in p.text.splitlines() if line.strip()] for p in pages]
 
     # A short line that appears on many pages is a running header or footer.
     counts: dict[str, int] = {}
     for lines in per_page:
-        for norm in {_normalize(l) for l in lines if not ARTICLE_RE.match(l)}:
+        for norm in {_normalize(line) for line in lines if not _is_structural_line(line)}:
             counts[norm] = counts.get(norm, 0) + 1
     threshold = max(3, int(0.4 * len(pages)))
     repeated = {n for n, c in counts.items() if c >= threshold}
@@ -90,7 +225,7 @@ def _clean_lines(pages: list[PageText]) -> list[Line]:
         for line in lines:
             if PAGE_NUMBER_RE.match(line):
                 continue
-            if not ARTICLE_RE.match(line) and len(line) < 100 and _normalize(line) in repeated:
+            if not _is_structural_line(line) and len(line) < 100 and _normalize(line) in repeated:
                 continue
             out.append(Line(line, page.page_number, page.source))
     return out
@@ -100,67 +235,375 @@ def _normalize(line: str) -> str:
     return PAGE_IN_LINE_RE.sub("#", line.lower())
 
 
-def _split_into_units(lines: list[Line]) -> list[tuple[str, list[Line]]]:
-    """Group lines by article. Lines before the first article get an empty heading."""
-    units: list[tuple[str, list[Line]]] = []
-    heading, current = "", []
-    for line in lines:
-        if ARTICLE_RE.match(line.text):
-            if current:
-                units.append((heading, current))
-            heading, current = line.text, [line]
+def _format_breadcrumb(hierarchy: dict[int, str], *, max_level: int | None = None) -> str:
+    parts = [
+        hierarchy[lvl]
+        for lvl in sorted(hierarchy)
+        if max_level is None or lvl < max_level
+    ]
+    return " > ".join(parts)
+
+
+def _has_later_body_heading(lines: list[Line], start_idx: int, *, has_articles: bool) -> bool:
+    """Return True if another article/section/hierarchy heading appears before any Annexe or EOF."""
+    for line in lines[start_idx:]:
+        text = line.text
+        if ANNEXE_RE.match(text):
+            return False
+        if ARTICLE_RE.match(text) or _hierarchy_level(text) is not None:
+            return True
+        if not has_articles and ROMAN_SECTION_RE.match(text):
+            return True
+    return False
+
+
+def _split_into_units(lines: list[Line]) -> list[_Unit]:
+    """Group lines into logical units (articles, hierarchy/Roman sections, annexes, signature)."""
+    if not lines:
+        return []
+
+    has_articles = any(ARTICLE_RE.match(line.text) for line in lines)
+    units: list[_Unit] = []
+    hierarchy: dict[int, str] = {}
+
+    unit_label = ""
+    unit_breadcrumb = ""
+    current: list[Line] = []
+    in_signature = False
+
+    def flush() -> None:
+        nonlocal current
+        if not current:
+            return
+        if unit_breadcrumb and unit_label:
+            full_heading = f"{unit_breadcrumb} > {unit_label}"
         else:
+            full_heading = unit_label or unit_breadcrumb
+        units.append(_Unit(full_heading, unit_label, unit_breadcrumb, current))
+        current = []
+
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        text = line.text
+
+        # Annexes always start a fresh unit even after a closing signature block.
+        if ANNEXE_RE.match(text):
+            flush()
+            in_signature = False
+            hierarchy.clear()
+            unit_label = text
+            unit_breadcrumb = ""
+            current = [line]
+            i += 1
+            continue
+
+        # Isolate closing signature blocks only when no structural body headings follow before Annexe/EOF.
+        if (
+            not in_signature
+            and SIGNATURE_RE.match(text)
+            and (units or current)
+            and not _has_later_body_heading(lines, i + 1, has_articles=has_articles)
+        ):
+            flush()
+            in_signature = True
+            unit_label = SIGNATURE_HEADING
+            unit_breadcrumb = ""
+            current = [line]
+            i += 1
+            continue
+
+        if in_signature:
             current.append(line)
-    if current:
-        units.append((heading, current))
-    if len(units) > 1 and units[0][0] == "":
-        units[0] = (PREAMBLE_HEADING, units[0][1])
+            i += 1
+            continue
+
+        h_level = _hierarchy_level(text)
+        if h_level is not None:
+            heading_text = text
+            # Absorb a short non-structural subtitle on the immediately following line
+            # (e.g. "TITRE II\nSANCTIONS" -> "TITRE II : SANCTIONS").
+            if STANDALONE_HIERARCHY_RE.match(text) and i + 1 < len(lines):
+                nxt = lines[i + 1].text
+                if (
+                    len(nxt) <= 100
+                    and not _is_structural_line(nxt)
+                    and not SIGNATURE_RE.match(nxt)
+                    and not SUBITEM_RE.match(nxt)
+                    and (has_articles or not ROMAN_SECTION_RE.match(nxt))
+                ):
+                    heading_text = f"{text} : {nxt}"
+                    i += 1
+
+            hierarchy[h_level] = heading_text
+            for deeper in [k for k in hierarchy if k > h_level]:
+                del hierarchy[deeper]
+
+            if has_articles:
+                # Flush previous unit and reset active unit context so any introductory lines
+                # before the next Article inherit the new hierarchy rather than the prior article.
+                flush()
+                unit_label = ""
+                unit_breadcrumb = _format_breadcrumb(hierarchy)
+                i += 1
+                continue
+
+            # Non-article document (circular/decision): hierarchy lines define units.
+            flush()
+            unit_breadcrumb = _format_breadcrumb(hierarchy, max_level=h_level)
+            unit_label = heading_text
+            current = [Line(heading_text, line.page, line.source)]
+            i += 1
+            continue
+
+        if has_articles and ARTICLE_RE.match(text):
+            flush()
+            unit_breadcrumb = _format_breadcrumb(hierarchy)
+            unit_label = text
+            current = [line]
+            i += 1
+            continue
+
+        if not has_articles and ROMAN_SECTION_RE.match(text):
+            flush()
+            unit_breadcrumb = _format_breadcrumb(hierarchy)
+            unit_label = text
+            current = [line]
+            i += 1
+            continue
+
+        current.append(line)
+        i += 1
+
+    flush()
+
+    if len(units) > 1 and units[0].heading == "":
+        first = units[0]
+        units[0] = _Unit(PREAMBLE_HEADING, PREAMBLE_HEADING, "", first.lines)
+
     return units
 
 
-def _pack(heading: str, lines: list[Line]) -> list[Chunk]:
-    """Turn one unit into chunks of at most about MAX_CHARS, cutting only between lines."""
+def _truncate_to_token_budget(text: str, budget: int) -> str:
+    """Truncate text cleanly to at most `budget` raw E5 tokens."""
+    if budget <= 0:
+        return ""
+    if _count_raw_tokens(text) <= budget:
+        return text
+    tokenizer = _get_tokenizer()
+    ids = tokenizer(text, add_special_tokens=False, truncation=True, max_length=budget, verbose=False)["input_ids"]
+    return tokenizer.decode(ids, skip_special_tokens=True).strip()
+
+
+def _header_prefix(unit: _Unit, *, continued: bool, max_tokens: int) -> str:
+    """Build optional hierarchy breadcrumb and '(suite)' header, capped so body always has room."""
+    header_parts: list[str] = []
+    if unit.breadcrumb:
+        header_parts.append(f"[{unit.breadcrumb}]")
+    if continued and unit.unit_label:
+        header_parts.append(f"{unit.unit_label} (suite)")
+    if not header_parts:
+        return ""
+
+    header = "\n".join(header_parts)
+    header_budget = max(8, int(max_tokens * 0.35))
+    if _count_raw_tokens(header) > header_budget:
+        header = _truncate_to_token_budget(header, header_budget)
+    return header
+
+
+def _render_chunk_text(unit: _Unit, lines: list[Line], *, continued: bool, max_tokens: int) -> str:
+    body = "\n".join(line.text for line in lines)
+    header = _header_prefix(unit, continued=continued, max_tokens=max_tokens)
+    return f"{header}\n{body}" if header else body
+
+
+def _slice_oversized_word(word: str, line: Line, unit: _Unit, max_tokens: int) -> list[Line]:
+    """Hard-split a single whitespace-free token that exceeds `max_tokens`."""
+    tokenizer = _get_tokenizer()
+    header = _header_prefix(unit, continued=True, max_tokens=max_tokens)
+    overhead = count_tokens(f"{header}\n" if header else "")
+    body_budget = max(1, max_tokens - overhead)
+
+    def piece_fits(piece: str) -> bool:
+        return (
+            count_tokens(
+                _render_chunk_text(unit, [Line(piece, line.page, line.source)], continued=True, max_tokens=max_tokens)
+            )
+            <= max_tokens
+        )
+
+    ids = tokenizer(word, add_special_tokens=False, truncation=False, verbose=False)["input_ids"]
+    out: list[Line] = []
+    start = 0
+    while start < len(ids):
+        end = min(len(ids), start + body_budget)
+        piece = tokenizer.decode(ids[start:end], skip_special_tokens=True).strip()
+        # SentencePiece decode->re-encode can add 1-2 boundary tokens; shrink until it strictly fits.
+        while end > start + 1 and piece and not piece_fits(piece):
+            end -= 1
+            piece = tokenizer.decode(ids[start:end], skip_special_tokens=True).strip()
+        if piece:
+            out.append(Line(piece, line.page, line.source))
+        start = end
+    return out or [Line(word[:max_tokens], line.page, line.source)]
+
+
+def _split_oversized_line(line: Line, unit: _Unit, max_tokens: int) -> list[Line]:
+    """Break a single line that exceeds max_tokens into sentence-, word-, or token-bounded lines."""
+    if count_tokens(_render_chunk_text(unit, [line], continued=True, max_tokens=max_tokens)) <= max_tokens:
+        return [line]
+
+    segments = SENTENCE_SPLIT_RE.split(line.text)
+    out: list[Line] = []
+    buf = ""
+
+    def fits(text: str) -> bool:
+        return count_tokens(
+            _render_chunk_text(unit, [Line(text, line.page, line.source)], continued=True, max_tokens=max_tokens)
+        ) <= max_tokens
+
+    def flush_buf() -> None:
+        nonlocal buf
+        if buf:
+            out.append(Line(buf, line.page, line.source))
+            buf = ""
+
+    for seg in segments:
+        candidate = f"{buf} {seg}".strip() if buf else seg
+        if fits(candidate):
+            buf = candidate
+            continue
+
+        flush_buf()
+        if fits(seg):
+            buf = seg
+            continue
+
+        # Fallback: split an individual giant sentence by words, then by tokens if a single word overflows.
+        words = seg.split()
+        word_buf = ""
+        for word in words:
+            w_cand = f"{word_buf} {word}".strip() if word_buf else word
+            if fits(w_cand):
+                word_buf = w_cand
+            else:
+                if word_buf:
+                    out.append(Line(word_buf, line.page, line.source))
+                    word_buf = ""
+                if fits(word):
+                    word_buf = word
+                else:
+                    out.extend(_slice_oversized_word(word, line, unit, max_tokens))
+        if word_buf:
+            out.append(Line(word_buf, line.page, line.source))
+
+    flush_buf()
+    return out or [line]
+
+
+def _find_subitem_split_index(
+    unit: _Unit,
+    current: list[Line],
+    *,
+    continued: bool,
+    max_tokens: int,
+) -> int | None:
+    """Return the latest numbered sub-item index in `current` that leaves a substantial prefix."""
+    start_idx = (
+        2
+        if (not continued and unit.unit_label and len(current) > 1 and current[0].text == unit.unit_label)
+        else 1
+    )
+    min_prefix_tokens = int(max_tokens * 0.35)
+
+    for idx in range(len(current) - 1, start_idx - 1, -1):
+        if SUBITEM_RE.match(current[idx].text):
+            prefix_tokens = count_tokens(
+                _render_chunk_text(unit, current[:idx], continued=continued, max_tokens=max_tokens)
+            )
+            if prefix_tokens >= min_prefix_tokens:
+                return idx
+    return None
+
+
+def _pack(unit: _Unit, *, max_tokens: int, overlap_tokens: int) -> list[Chunk]:
+    """Pack one logical unit into chunks strictly bounded by `max_tokens` E5 tokens."""
+    expanded: list[Line] = []
+    for line in unit.lines:
+        expanded.extend(_split_oversized_line(line, unit, max_tokens))
 
     chunks: list[Chunk] = []
     current: list[Line] = []
-    size = 0
     continued = False
 
-    def flush() -> None:
-        body = "\n".join(l.text for l in current)
-        text = f"{heading} (suite)\n{body}" if continued and heading else body
+    def flush(batch: list[Line]) -> None:
+        text = _render_chunk_text(unit, batch, continued=continued, max_tokens=max_tokens)
         chunks.append(
             Chunk(
                 text=text,
-                source=current[0].source,
-                page=current[0].page,
-                page_end=current[-1].page,
-                heading=heading,
-                doc_title=_title_from_source(current[0].source),
+                source=batch[0].source,
+                page=batch[0].page,
+                page_end=batch[-1].page,
+                heading=unit.heading,
+                doc_title=_title_from_source(batch[0].source),
             )
         )
 
-    for line in lines:
-        added = len(line.text) + 1
-        if current and size + added > settings.MAX_CHARS:
-            flush()
-            continued = True
-            current = _overlap_tail(current)
-            size = sum(len(l.text) + 1 for l in current)
+    def fits(batch: list[Line], *, is_continued: bool) -> bool:
+        return count_tokens(_render_chunk_text(unit, batch, continued=is_continued, max_tokens=max_tokens)) <= max_tokens
+
+    for line in expanded:
+        if current and not fits(current + [line], is_continued=continued):
+            # If the incoming line itself begins a numbered sub-item, flush current intact
+            # and start cleanly at the new sub-item without overlap.
+            if SUBITEM_RE.match(line.text):
+                flush(current)
+                continued = True
+                current = []
+            else:
+                split_idx = _find_subitem_split_index(
+                    unit, current, continued=continued, max_tokens=max_tokens
+                )
+                if split_idx is not None:
+                    flush(current[:split_idx])
+                    continued = True
+                    tail = current[split_idx:]
+                    # Re-pack carried tail safely if '(suite)' header pushed it over max_tokens.
+                    current = []
+                    for tail_line in tail:
+                        if current and not fits(current + [tail_line], is_continued=True):
+                            flush(current)
+                            current = _overlap_tail(current, overlap_tokens)
+                            while current and not fits(current + [tail_line], is_continued=True):
+                                current = current[1:]
+                        current.append(tail_line)
+                    if current and not fits(current + [line], is_continued=True):
+                        flush(current)
+                        current = _overlap_tail(current, overlap_tokens)
+                else:
+                    flush(current)
+                    continued = True
+                    current = _overlap_tail(current, overlap_tokens)
+
+            # Trim overlap if overlap + new line would still exceed max_tokens.
+            while current and not fits(current + [line], is_continued=continued):
+                current = current[1:]
+
         current.append(line)
-        size += added
 
     if current:
-        flush()
+        flush(current)
     return chunks
 
 
-def _overlap_tail(lines: list[Line]) -> list[Line]:
+def _overlap_tail(lines: list[Line], overlap_tokens: int) -> list[Line]:
+    if overlap_tokens <= 0 or len(lines) <= 1:
+        return []
     tail: list[Line] = []
-    total = 0
     for line in reversed(lines[1:]):  # never carry over the whole chunk
-        if total + len(line.text) + 1 > settings.OVERLAP_CHARS:
+        candidate = [line] + tail
+        if _count_raw_tokens("\n".join(item.text for item in candidate)) > overlap_tokens:
             break
-        tail.insert(0, line)
-        total += len(line.text) + 1
+        tail = candidate
     return tail
