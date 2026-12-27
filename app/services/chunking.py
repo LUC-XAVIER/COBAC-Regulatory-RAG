@@ -13,7 +13,7 @@ from app.services.loader import PageText
 PREAMBLE_HEADING = "Préambule et textes visés"
 SIGNATURE_HEADING = "Signature et adoption"
 E5_HARD_TOKEN_LIMIT = 512
-MIN_TOKEN_LIMIT = 16
+MIN_TOKEN_LIMIT = 32
 MAX_HEADING_CHARS = 120
 
 # A real article heading: "Article 7", "Article 7 :", "Article 7 -", "Article 7 (nouveau)",

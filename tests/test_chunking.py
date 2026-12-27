@@ -268,6 +268,17 @@ def test_overlap_preserved_on_prose_splits_and_empty_pages_handled():
 def test_invalid_max_tokens_raises_value_error():
     with pytest.raises(ValueError, match="max_tokens"):
         chunk_pages([page(1, "Article 1 : Objet\nTexte.")], max_tokens=0)
+    with pytest.raises(ValueError, match="max_tokens"):
+        chunk_pages([page(1, "Article 1 : Objet\nTexte.")], max_tokens=31)
+
+
+def test_min_token_limit_32_strictly_honored_with_long_breadcrumb_and_giant_word():
+    long_title = "TITRE I : " + " ".join(f"DISPOSITION{i}" for i in range(40))
+    giant_word = "https://cobac.cemac.int/" + ("reglementation2024" * 40)
+    text = f"{long_title}\nArticle 1 : Référence\n{giant_word}"
+    chunks = chunk_pages([page(1, text)], max_tokens=32, overlap_tokens=4)
+    assert len(chunks) > 1
+    assert all(count_tokens(c.text) <= 32 for c in chunks)
 
 
 def test_config_rejects_invalid_token_chunk_settings():
