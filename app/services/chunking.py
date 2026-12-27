@@ -14,14 +14,20 @@ PREAMBLE_HEADING = "Préambule et textes visés"
 SIGNATURE_HEADING = "Signature et adoption"
 E5_HARD_TOKEN_LIMIT = 512
 MIN_TOKEN_LIMIT = 16
+MAX_HEADING_CHARS = 120
 
 # A real article heading: "Article 7", "Article 7 :", "Article 7 -", "Article 7 (nouveau)",
-# "Art. 7.", "ARTICLE PREMIER", "Article Ier", "Article unique", "Article 7 bis -".
+# "Art. 7.", "ARTICLE PREMIER", "ARTICLE 1ER", "Article Ier", "Article unique", "Article 7 bis -".
 # The number must be followed by end-of-line or punctuation so in-text references such as
 # "Article 12 du présent règlement" or "Article 12, alinéa 2" are NOT treated as headings.
+ARTICLE_LABEL_RE = re.compile(
+    r"^(?:Article|ARTICLE|Art\.)\s+"
+    r"(?:1er|1ER|Ier|IER|premier|Premier|PREMIER|unique|Unique|UNIQUE|\d+|[IVXLC]+)"
+    r"(?:\s*(?:bis|ter|quater))?"
+)
 ARTICLE_RE = re.compile(
     r"^(?:Article|ARTICLE|Art\.)\s+"
-    r"(?:\d+|premier|Premier|PREMIER|1er|Ier|unique|Unique|UNIQUE|[IVXLC]+)"
+    r"(?:1er|1ER|Ier|IER|premier|Premier|PREMIER|unique|Unique|UNIQUE|\d+|[IVXLC]+)"
     r"(?:\s*(?:bis|ter|quater))?"
     r"\s*(?:$|[:.\-–—(])"
 )
@@ -32,7 +38,7 @@ HIERARCHY_PATTERNS: tuple[tuple[int, re.Pattern[str]], ...] = (
         1,
         re.compile(
             r"^(?:TITRE|Titre)\s+"
-            r"(?:\d+|premier|Premier|PREMIER|1er|Ier|unique|Unique|UNIQUE|[IVXLC]+)"
+            r"(?:\d+|premier|Premier|PREMIER|1er|1ER|Ier|IER|unique|Unique|UNIQUE|[IVXLC]+)"
             r"\s*(?:$|[:.\-–—])"
         ),
     ),
@@ -40,7 +46,7 @@ HIERARCHY_PATTERNS: tuple[tuple[int, re.Pattern[str]], ...] = (
         2,
         re.compile(
             r"^(?:CHAPITRE|Chapitre)\s+"
-            r"(?:\d+|premier|Premier|PREMIER|1er|Ier|unique|Unique|UNIQUE|[IVXLC]+)"
+            r"(?:\d+|premier|Premier|PREMIER|1er|1ER|Ier|IER|unique|Unique|UNIQUE|[IVXLC]+)"
             r"\s*(?:$|[:.\-–—])"
         ),
     ),
@@ -48,7 +54,8 @@ HIERARCHY_PATTERNS: tuple[tuple[int, re.Pattern[str]], ...] = (
         3,
         re.compile(
             r"^(?:SECTION|Section)\s+"
-            r"(?:\d+|première|Première|PREMIERE|PREMIÈRE|1ère|1ere|Ière|unique|Unique|UNIQUE|[IVXLC]+)"
+            r"(?:\d+|première|Première|PREMIERE|PREMIÈRE|1ère|1ere|1ÈRE|1ERE|Ière|IÈRE|IERE|"
+            r"unique|Unique|UNIQUE|[IVXLC]+)"
             r"\s*(?:$|[:.\-–—])"
         ),
     ),
@@ -56,7 +63,8 @@ HIERARCHY_PATTERNS: tuple[tuple[int, re.Pattern[str]], ...] = (
         4,
         re.compile(
             r"^(?:SOUS-SECTION|Sous-section|Sous-Section)\s+"
-            r"(?:\d+|première|Première|PREMIERE|PREMIÈRE|1ère|1ere|Ière|unique|Unique|UNIQUE|[IVXLC]+)"
+            r"(?:\d+|première|Première|PREMIERE|PREMIÈRE|1ère|1ere|1ÈRE|1ERE|Ière|IÈRE|IERE|"
+            r"unique|Unique|UNIQUE|[IVXLC]+)"
             r"\s*(?:$|[:.\-–—])"
         ),
     ),
@@ -65,7 +73,8 @@ HIERARCHY_PATTERNS: tuple[tuple[int, re.Pattern[str]], ...] = (
 # Standalone hierarchy heading without inline subtitle (e.g. "TITRE II" followed by "SANCTIONS" on next line).
 STANDALONE_HIERARCHY_RE = re.compile(
     r"^(?:TITRE|Titre|CHAPITRE|Chapitre|SECTION|Section|SOUS-SECTION|Sous-section|Sous-Section)\s+"
-    r"(?:\d+|premier|Premier|PREMIER|première|Première|PREMIERE|PREMIÈRE|1er|1ère|1ere|Ier|Ière|"
+    r"(?:\d+|premier|Premier|PREMIER|première|Première|PREMIERE|PREMIÈRE|"
+    r"1er|1ER|1ère|1ere|1ÈRE|1ERE|Ier|IER|Ière|IÈRE|IERE|"
     r"unique|Unique|UNIQUE|[IVXLC]+)\s*$"
 )
 
@@ -82,7 +91,9 @@ ANNEXE_RE = re.compile(
 
 # Closing signature/adoption markers at the end of a regulatory text.
 SIGNATURE_RE = re.compile(
-    r"^(?:Fait\s+à\s+\S|Ainsi\s+délibéré|Pour\s+la\s+Commission\s+Bancaire|"
+    r"^(?:Fait\s+à\s+\S|Adopté\s+à\s+\S|"
+    r"Ainsi\s+(?:délibéré|décidé|fait)(?:\s+et\s+(?:fait|délibéré|décidé|adopté))?|"
+    r"Pour\s+la\s+Commission\s+Bancaire|"
     r"Pour\s+le\s+Conseil(?:\s+des\s+Ministres)?\s*(?:$|,)|(?:Ont\s+signé|Signé)\s*(?:$|:))",
     re.IGNORECASE,
 )
@@ -257,6 +268,22 @@ def _has_later_body_heading(lines: list[Line], start_idx: int, *, has_articles: 
     return False
 
 
+def _extract_unit_label(text: str, *, is_article: bool = False) -> str:
+    """Return a concise unit label for Chunk.heading and continuation headers.
+
+    Short headings (<= MAX_HEADING_CHARS) are kept verbatim; inline-prose articles
+    exceeding the cap fall back to their canonical article label (e.g. 'Article 1er').
+    """
+    if len(text) <= MAX_HEADING_CHARS:
+        return text
+    if is_article:
+        m = ARTICLE_LABEL_RE.match(text)
+        if m:
+            return m.group(0).strip()
+    clipped = text[:MAX_HEADING_CHARS].rsplit(" ", 1)[0].rstrip(" :-–—;,.")
+    return f"{clipped}…" if clipped else text[:MAX_HEADING_CHARS]
+
+
 def _split_into_units(lines: list[Line]) -> list[_Unit]:
     """Group lines into logical units (articles, hierarchy/Roman sections, annexes, signature)."""
     if not lines:
@@ -351,7 +378,7 @@ def _split_into_units(lines: list[Line]) -> list[_Unit]:
             # Non-article document (circular/decision): hierarchy lines define units.
             flush()
             unit_breadcrumb = _format_breadcrumb(hierarchy, max_level=h_level)
-            unit_label = heading_text
+            unit_label = _extract_unit_label(heading_text)
             current = [Line(heading_text, line.page, line.source)]
             i += 1
             continue
@@ -359,7 +386,7 @@ def _split_into_units(lines: list[Line]) -> list[_Unit]:
         if has_articles and ARTICLE_RE.match(text):
             flush()
             unit_breadcrumb = _format_breadcrumb(hierarchy)
-            unit_label = text
+            unit_label = _extract_unit_label(text, is_article=True)
             current = [line]
             i += 1
             continue
@@ -367,7 +394,7 @@ def _split_into_units(lines: list[Line]) -> list[_Unit]:
         if not has_articles and ROMAN_SECTION_RE.match(text):
             flush()
             unit_breadcrumb = _format_breadcrumb(hierarchy)
-            unit_label = text
+            unit_label = _extract_unit_label(text)
             current = [line]
             i += 1
             continue
@@ -396,20 +423,38 @@ def _truncate_to_token_budget(text: str, budget: int) -> str:
 
 
 def _header_prefix(unit: _Unit, *, continued: bool, max_tokens: int) -> str:
-    """Build optional hierarchy breadcrumb and '(suite)' header, capped so body always has room."""
-    header_parts: list[str] = []
-    if unit.breadcrumb:
-        header_parts.append(f"[{unit.breadcrumb}]")
-    if continued and unit.unit_label:
-        header_parts.append(f"{unit.unit_label} (suite)")
-    if not header_parts:
+    """Build optional hierarchy breadcrumb and '(suite)' header, preserving '[...]' and '(suite)'."""
+    has_breadcrumb = bool(unit.breadcrumb)
+    has_suite = bool(continued and unit.unit_label)
+    if not has_breadcrumb and not has_suite:
         return ""
 
-    header = "\n".join(header_parts)
     header_budget = max(8, int(max_tokens * 0.35))
-    if _count_raw_tokens(header) > header_budget:
-        header = _truncate_to_token_budget(header, header_budget)
-    return header
+    parts: list[str] = []
+
+    if has_breadcrumb and has_suite:
+        suite_suffix = " (suite)"
+        suite_suffix_toks = _count_raw_tokens(suite_suffix)
+        label_budget = max(4, min(header_budget // 2, _count_raw_tokens(unit.unit_label) + suite_suffix_toks))
+        breadcrumb_budget = max(4, header_budget - label_budget - 2)  # reserve tokens for '[' and ']'
+        bc = _truncate_to_token_budget(unit.breadcrumb, breadcrumb_budget)
+        if bc:
+            parts.append(f"[{bc}]")
+        lbl = _truncate_to_token_budget(unit.unit_label, max(2, label_budget - suite_suffix_toks))
+        if lbl:
+            parts.append(f"{lbl}{suite_suffix}")
+    elif has_breadcrumb:
+        bc = _truncate_to_token_budget(unit.breadcrumb, max(2, header_budget - 2))
+        if bc:
+            parts.append(f"[{bc}]")
+    else:
+        suite_suffix = " (suite)"
+        suite_suffix_toks = _count_raw_tokens(suite_suffix)
+        lbl = _truncate_to_token_budget(unit.unit_label, max(2, header_budget - suite_suffix_toks))
+        if lbl:
+            parts.append(f"{lbl}{suite_suffix}")
+
+    return "\n".join(parts)
 
 
 def _render_chunk_text(unit: _Unit, lines: list[Line], *, continued: bool, max_tokens: int) -> str:
@@ -512,7 +557,12 @@ def _find_subitem_split_index(
     """Return the latest numbered sub-item index in `current` that leaves a substantial prefix."""
     start_idx = (
         2
-        if (not continued and unit.unit_label and len(current) > 1 and current[0].text == unit.unit_label)
+        if (
+            not continued
+            and unit.unit_label
+            and len(current) > 1
+            and current[0].text.startswith(unit.unit_label)
+        )
         else 1
     )
     min_prefix_tokens = int(max_tokens * 0.35)
