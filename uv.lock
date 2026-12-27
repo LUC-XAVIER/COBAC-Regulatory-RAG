@@ -541,6 +541,7 @@ dependencies = [
     { name = "python-multipart" },
     { name = "sentence-transformers" },
     { name = "sqlalchemy" },
+    { name = "transformers" },
     { name = "uvicorn" },
 ]
 
@@ -569,6 +570,7 @@ requires-dist = [
     { name = "python-multipart", specifier = ">=0.0.32" },
     { name = "sentence-transformers", specifier = ">=5.6.1" },
     { name = "sqlalchemy", specifier = ">=2" },
+    { name = "transformers", specifier = ">=5.0.0" },
     { name = "uvicorn", specifier = ">=0.51.0" },
 ]
 
