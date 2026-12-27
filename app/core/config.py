@@ -15,8 +15,10 @@ class Settings(BaseSettings):
 
     EMBEDDING_DIM: int
     EMBEDDING_MODEL: str
-    MAX_CHARS: int
-    OVERLAP_CHARS: int
+    MAX_CHARS: int = 1800
+    OVERLAP_CHARS: int = 200
+    MAX_TOKENS: int = Field(default=440, ge=32, le=500)
+    OVERLAP_TOKENS: int = Field(default=50, ge=0)
 
     NVIDIA_API_KEY: str
     NVIDIA_BASE_URL: str
@@ -46,6 +48,12 @@ class Settings(BaseSettings):
     def _distinct_audit_hmac_key(self) -> "Settings":
         if self.AUDIT_HMAC_KEY == self.SECRET_KEY:
             raise ValueError("AUDIT_HMAC_KEY must be distinct from SECRET_KEY")
+        return self
+
+    @model_validator(mode="after")
+    def _validate_token_chunk_settings(self) -> "Settings":
+        if self.OVERLAP_TOKENS >= self.MAX_TOKENS:
+            raise ValueError("OVERLAP_TOKENS must be strictly less than MAX_TOKENS")
         return self
 
 
