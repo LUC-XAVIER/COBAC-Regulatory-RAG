@@ -4,6 +4,7 @@ from datetime import date
 import numpy as np
 import pytest
 from sqlalchemy import func, select
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.core.config import settings
 from app.core.security import hash_password
@@ -317,6 +318,42 @@ class TestDocumentStreaming:
         assert doc.storage_key not in r_missing_file.text
         assert str(tmp_path) not in r_missing_file.text
 
+    def test_stream_sanitizes_crlf_non_ascii_and_path_traversal_filenames(
+        self, client, db_session, _setup
+    ):
+        doc_crlf = seed_document(db_session, _setup, filename="bad\r\nX-Injected: yes.pdf")
+        doc_non_ascii = seed_document(db_session, _setup, filename="éàü.pdf")
+        doc_traversal = seed_document(db_session, _setup, filename="..\\..\\evil.pdf")
+        login_as(client, db_session, "analyst@bank.cm", role="user")
+
+        r1 = client.get(f"/api/v1/documents/{doc_crlf.id}/file")
+        assert r1.status_code == 200
+        assert r1.headers["cache-control"] == "private, no-store"
+        assert "x-injected" not in r1.headers
+        assert "\r" not in r1.headers["content-disposition"]
+        assert "\n" not in r1.headers["content-disposition"]
+
+        r2 = client.get(f"/api/v1/documents/{doc_non_ascii.id}/file")
+        assert r2.status_code == 200
+        cd2 = r2.headers["content-disposition"]
+        assert 'filename="document.pdf"' in cd2
+        assert "filename*=UTF-8''%C3%A9%C3%A0%C3%BC.pdf" in cd2
+
+        r3 = client.get(f"/api/v1/documents/{doc_traversal.id}/file")
+        assert r3.status_code == 200
+        cd3 = r3.headers["content-disposition"]
+        assert ".." not in cd3
+        assert 'filename="evil.pdf"' in cd3
+
+    def test_non_admin_can_stream_abrogated_document(self, client, db_session, _setup):
+        doc = seed_document(db_session, _setup, status="abrogated")
+        expected_bytes = _setup.read(doc.storage_key)
+        login_as(client, db_session, "analyst@bank.cm", role="user")
+
+        resp = client.get(f"/api/v1/documents/{doc.id}/file")
+        assert resp.status_code == 200
+        assert resp.content == expected_bytes
+
 
 class TestDocumentMetadataUpdate:
     def test_regular_user_cannot_patch_document(self, client, db_session, _setup):
@@ -399,8 +436,52 @@ class TestDocumentMetadataUpdate:
             f"/api/v1/documents/{doc.id}", json={"language": " a "}, headers=headers
         ).status_code == 422
         assert client.patch(
+            f"/api/v1/documents/{doc.id}", json={"status": None}, headers=headers
+        ).status_code == 422
+        assert client.patch(
+            f"/api/v1/documents/{doc.id}", json={"language": None}, headers=headers
+        ).status_code == 422
+        assert client.patch(
             "/api/v1/documents/999999", json={"status": "amended"}, headers=headers
         ).status_code == 404
+
+    def test_noop_patch_writes_no_audit_log_and_published_on_can_be_cleared(
+        self, client, db_session, _setup
+    ):
+        doc = seed_document(db_session, _setup, status="in_force", published_on=date(2018, 4, 15))
+        headers = login_as(client, db_session, "admin@bank.cm", role="admin")
+
+        r_noop = client.patch(
+            f"/api/v1/documents/{doc.id}",
+            json={"status": "in_force"},
+            headers=headers,
+        )
+        assert r_noop.status_code == 200
+        assert (
+            db_session.scalar(
+                select(AuditLog).where(
+                    AuditLog.action == "document_updated",
+                    AuditLog.target_id == str(doc.id),
+                )
+            )
+            is None
+        )
+
+        r_clear = client.patch(
+            f"/api/v1/documents/{doc.id}",
+            json={"published_on": None},
+            headers=headers,
+        )
+        assert r_clear.status_code == 200
+        assert r_clear.json()["published_on"] is None
+        log = db_session.scalar(
+            select(AuditLog).where(
+                AuditLog.action == "document_updated",
+                AuditLog.target_id == str(doc.id),
+            )
+        )
+        assert log is not None
+        assert log.detail["published_on"] == {"from": "2018-04-15", "to": None}
 
 
 class TestDocumentDelete:
@@ -454,11 +535,48 @@ class TestDocumentDelete:
         assert log is not None
         assert log.detail["filename"] == doc.filename
 
-    def test_delete_rolls_back_db_if_storage_delete_fails(self, client, db_session, _setup, monkeypatch):
+    def test_delete_does_not_remove_file_if_db_commit_fails(
+        self, client, db_session, _setup, monkeypatch
+    ):
         doc = seed_document(
             db_session,
             _setup,
             chunks=[("Article 1", "Contenu protégé", 1, 1, 0)],
+        )
+        doc_id = doc.id
+        storage_key = doc.storage_key
+        headers = login_as(client, db_session, "admin@bank.cm", role="admin")
+
+        delete_called = False
+        orig_delete = _setup.delete
+
+        def spy_delete(key: str) -> None:
+            nonlocal delete_called
+            delete_called = True
+            orig_delete(key)
+
+        def fail_commit() -> None:
+            raise SQLAlchemyError("simulated commit failure")
+
+        monkeypatch.setattr(_setup, "delete", spy_delete)
+        monkeypatch.setattr(db_session, "commit", fail_commit)
+
+        resp = client.delete(f"/api/v1/documents/{doc_id}", headers=headers)
+        assert resp.status_code == 500
+        assert not delete_called
+        assert _setup.exists(storage_key)
+
+        db_session.expire_all()
+        assert db_session.get(Document, doc_id) is not None
+        assert db_session.scalar(select(func.count()).select_from(ChunkRow).where(ChunkRow.document_id == doc_id)) == 1
+
+    def test_delete_commits_db_and_logs_if_storage_delete_fails_after_commit(
+        self, client, db_session, _setup, monkeypatch, caplog
+    ):
+        doc = seed_document(
+            db_session,
+            _setup,
+            chunks=[("Article 1", "Contenu orphelin", 1, 1, 0)],
         )
         doc_id = doc.id
         headers = login_as(client, db_session, "admin@bank.cm", role="admin")
@@ -468,13 +586,12 @@ class TestDocumentDelete:
 
         monkeypatch.setattr(_setup, "delete", boom)
 
-        resp = client.delete(f"/api/v1/documents/{doc_id}", headers=headers)
-        assert resp.status_code == 500
+        with caplog.at_level("WARNING"):
+            resp = client.delete(f"/api/v1/documents/{doc_id}", headers=headers)
 
-        # DB row, chunks, and audit log must reflect rollback
-        db_session.expire_all()
-        assert db_session.get(Document, doc_id) is not None
-        assert db_session.scalar(select(func.count()).select_from(ChunkRow).where(ChunkRow.document_id == doc_id)) == 1
+        assert resp.status_code == 204
+        assert db_session.get(Document, doc_id) is None
+        assert db_session.scalar(select(func.count()).select_from(ChunkRow).where(ChunkRow.document_id == doc_id)) == 0
         assert (
             db_session.scalar(
                 select(AuditLog).where(
@@ -482,8 +599,9 @@ class TestDocumentDelete:
                     AuditLog.target_id == str(doc_id),
                 )
             )
-            is None
+            is not None
         )
+        assert any("orphaned" in rec.message.lower() or "delete" in rec.message.lower() for rec in caplog.records)
 
     def test_superadmin_can_patch_and_delete_document(self, client, db_session, _setup):
         doc = seed_document(db_session, _setup)
