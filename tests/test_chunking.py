@@ -1,4 +1,7 @@
-from app.core.config import settings
+import pytest
+from pydantic import ValidationError
+
+from app.core.config import Settings, settings
 from app.services.chunking import Chunk, chunk_pages, count_tokens
 from app.services.loader import PageText
 
@@ -263,8 +266,96 @@ def test_overlap_preserved_on_prose_splits_and_empty_pages_handled():
 
 
 def test_invalid_max_tokens_raises_value_error():
-    import pytest
-
     with pytest.raises(ValueError, match="max_tokens"):
         chunk_pages([page(1, "Article 1 : Objet\nTexte.")], max_tokens=0)
+
+
+def test_config_rejects_invalid_token_chunk_settings():
+    base_kwargs = {
+        "EMBEDDING_DIM": 384,
+        "EMBEDDING_MODEL": "intfloat/multilingual-e5-small",
+        "NVIDIA_API_KEY": "test-key",
+        "NVIDIA_BASE_URL": "https://example.com/v1",
+        "NVIDIA_MODEL": "test-model",
+        "SECRET_KEY": "a" * 32,
+        "AUDIT_HMAC_KEY": "b" * 32,
+    }
+    with pytest.raises(ValidationError, match="OVERLAP_TOKENS"):
+        Settings(**base_kwargs, MAX_TOKENS=100, OVERLAP_TOKENS=100)
+    with pytest.raises(ValidationError, match="OVERLAP_TOKENS"):
+        Settings(**base_kwargs, MAX_TOKENS=100, OVERLAP_TOKENS=150)
+    with pytest.raises(ValidationError):
+        Settings(**base_kwargs, MAX_TOKENS=501, OVERLAP_TOKENS=50)
+
+
+def test_all_caps_french_ordinal_headings_match():
+    text = (
+        "TITRE 1ER : DISPOSITIONS GENERALES\n"
+        "SECTION 1ÈRE : OBJET\n"
+        "ARTICLE 1ER : CHAMP\n"
+        "Texte premier.\n"
+        "TITRE IER : REGIME PRUDENTIEL\n"
+        "SOUS-SECTION 1ÈRE : FONDS PROPRES\n"
+        "ARTICLE IER - CAPITAL\n"
+        "Texte second."
+    )
+    chunks = chunk_pages([page(1, text)])
+    assert len(chunks) == 2
+    assert "TITRE 1ER : DISPOSITIONS GENERALES" in chunks[0].heading
+    assert "SECTION 1ÈRE : OBJET" in chunks[0].heading
+    assert "ARTICLE 1ER : CHAMP" in chunks[0].heading
+    assert "TITRE IER : REGIME PRUDENTIEL" in chunks[1].heading
+    assert "SOUS-SECTION 1ÈRE : FONDS PROPRES" in chunks[1].heading
+    assert "ARTICLE IER - CAPITAL" in chunks[1].heading
+
+
+def test_cobac_ainsi_decide_and_adopte_closing_blocks_isolated():
+    text = (
+        "Article 13 : Publication\n"
+        "Le présent règlement est publié au Bulletin Officiel de la CEMAC.\n"
+        "Ainsi décidé et fait à Libreville, le 16 janvier 2018, en présence de :\n"
+        "Monsieur Abbas Mahamat Tolli, Président ;\n"
+        "Madame X, Commissaire ;\n"
+        "Pour la Commission Bancaire,\n"
+        "Le Président"
+    )
+    chunks = chunk_pages([page(1, text)])
+    assert len(chunks) == 2
+    assert "Article 13" in chunks[0].heading
+    assert "Ainsi décidé" not in chunks[0].text
+    assert "Commissaire" not in chunks[0].text
+    assert chunks[1].heading == "Signature et adoption"
+    assert "Ainsi décidé et fait à Libreville" in chunks[1].text
+    assert "Pour la Commission Bancaire" in chunks[1].text
+
+    adopte_text = (
+        "Article 5 : Entrée en vigueur\n"
+        "Entre en vigueur immédiatement.\n"
+        "Adopté à Yaoundé, le 10 mars 2022\n"
+        "Le Président"
+    )
+    adopte_chunks = chunk_pages([page(1, adopte_text)])
+    assert len(adopte_chunks) == 2
+    assert "Adopté à Yaoundé" not in adopte_chunks[0].text
+    assert adopte_chunks[1].heading == "Signature et adoption"
+
+
+def test_inline_prose_article_uses_concise_heading_and_preserves_suite_and_brackets():
+    long_title = "TITRE I : " + " ".join(f"DISPOSITION{i}" for i in range(60))
+    long_inline_body = " ".join(
+        f"Les établissements de microfinance doivent respecter la norme prudentielle numéro {i}."
+        for i in range(50)
+    )
+    text = f"{long_title}\nArticle 1er - {long_inline_body}"
+    chunks = chunk_pages([page(1, text)], max_tokens=120, overlap_tokens=10)
+    assert len(chunks) > 1
+    # Heading should store concise "Article 1er", not the entire inline prose paragraph
+    assert chunks[0].heading.endswith("> Article 1er")
+    assert "norme prudentielle" not in chunks[0].heading
+    # Continuation header must preserve both closing ']' on truncated breadcrumb and '(suite)'
+    cont_lines = chunks[1].text.splitlines()
+    assert cont_lines[0].startswith("[") and cont_lines[0].endswith("]")
+    assert cont_lines[1] == "Article 1er (suite)"
+    assert all(count_tokens(c.text) <= 120 for c in chunks)
+
 
