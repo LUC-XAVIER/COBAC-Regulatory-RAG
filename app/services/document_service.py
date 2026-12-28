@@ -9,10 +9,12 @@ from enum import Enum
 from pathlib import Path
 from typing import get_args
 
+import numpy as np
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.db.models import Chunk as ChunkRow
 from app.db.models import Document
 from app.schemas.documents import DocumentStatusLiteral
@@ -59,7 +61,27 @@ class IngestResult:
     reason: str = ""
 
 
-def ingest_pdf(session: Session, storage: Storage, embedding_model, filename: str, data: bytes) -> IngestResult:
+def _embed_passages_batched(embedding_model, texts: list[str], batch_size: int) -> np.ndarray:
+    """Embed chunk texts in bounded batches to avoid memory spikes on large PDFs."""
+    effective_batch = max(1, batch_size)
+    if len(texts) <= effective_batch:
+        return embedding_model.embed_passages(texts)
+    batches = [
+        embedding_model.embed_passages(texts[i : i + effective_batch])
+        for i in range(0, len(texts), effective_batch)
+    ]
+    return np.vstack(batches)
+
+
+def ingest_pdf(
+    session: Session,
+    storage: Storage,
+    embedding_model,
+    filename: str,
+    data: bytes,
+    *,
+    batch_size: int | None = None,
+) -> IngestResult:
     """Store one PDF: original file in storage, document and chunks (text + vectors) in the
     database, written in a single transaction."""
     safe_name = re.split(r"[\\/]", filename)[-1] or "document.pdf"
@@ -71,6 +93,7 @@ def ingest_pdf(session: Session, storage: Storage, embedding_model, filename: st
     if session.scalar(select(Document.id).where(Document.sha256 == digest)) is not None:
         return IngestResult(IngestOutcome.DUPLICATE)
 
+    effective_batch = batch_size if batch_size is not None else settings.EMBEDDING_BATCH_SIZE
     try:
         with tempfile.TemporaryDirectory() as tmp:
             pdf_path = Path(tmp) / safe_name  # keeps the real file name as the citation source
@@ -80,7 +103,7 @@ def ingest_pdf(session: Session, storage: Storage, embedding_model, filename: st
         chunks = chunk_pages(pages)
         if not chunks:
             return IngestResult(IngestOutcome.FAILED, reason="no extractable text (scanned PDF?)")
-        vectors = embedding_model.embed_passages([c.text for c in chunks])
+        vectors = _embed_passages_batched(embedding_model, [c.text for c in chunks], effective_batch)
     except Exception:
         logger.exception("Failed to read %s", safe_name)
         return IngestResult(IngestOutcome.FAILED, reason="could not read the PDF")
