@@ -112,6 +112,16 @@ PAGE_IN_LINE_RE = re.compile(
 
 SENTENCE_SPLIT_RE = re.compile(r"(?<=[.;!?])\s+")
 
+TABLE_SEPARATOR_RE = re.compile(r"^\|(?:\s*:?-{3,}:?\s*\|)+$")
+
+
+def _is_table_line(text: str) -> bool:
+    return text.startswith("|") and text.endswith("|") and text.count("|") >= 2
+
+
+def _is_table_separator(text: str) -> bool:
+    return bool(TABLE_SEPARATOR_RE.match(text))
+
 
 @lru_cache(maxsize=1)
 def _get_tokenizer():
@@ -226,7 +236,11 @@ def _clean_lines(pages: list[PageText]) -> list[Line]:
     # A short line that appears on many pages is a running header or footer.
     counts: dict[str, int] = {}
     for lines in per_page:
-        for norm in {_normalize(line) for line in lines if not _is_structural_line(line)}:
+        for norm in {
+            _normalize(line)
+            for line in lines
+            if not _is_structural_line(line) and not _is_table_line(line)
+        }:
             counts[norm] = counts.get(norm, 0) + 1
     threshold = max(3, int(0.4 * len(pages)))
     repeated = {n for n, c in counts.items() if c >= threshold}
@@ -236,7 +250,12 @@ def _clean_lines(pages: list[PageText]) -> list[Line]:
         for line in lines:
             if PAGE_NUMBER_RE.match(line):
                 continue
-            if not _is_structural_line(line) and len(line) < 100 and _normalize(line) in repeated:
+            if (
+                not _is_structural_line(line)
+                and not _is_table_line(line)
+                and len(line) < 100
+                and _normalize(line) in repeated
+            ):
                 continue
             out.append(Line(line, page.page_number, page.source))
     return out
@@ -586,6 +605,8 @@ def _pack(unit: _Unit, *, max_tokens: int, overlap_tokens: int) -> list[Chunk]:
     chunks: list[Chunk] = []
     current: list[Line] = []
     continued = False
+    active_table_header: list[Line] = []
+    table_body_start_idx: int = -1
 
     def flush(batch: list[Line]) -> None:
         text = _render_chunk_text(unit, batch, continued=continued, max_tokens=max_tokens)
@@ -603,11 +624,61 @@ def _pack(unit: _Unit, *, max_tokens: int, overlap_tokens: int) -> list[Chunk]:
     def fits(batch: list[Line], *, is_continued: bool) -> bool:
         return count_tokens(_render_chunk_text(unit, batch, continued=is_continued, max_tokens=max_tokens)) <= max_tokens
 
-    for line in expanded:
+    def _is_only_unit_heading(batch: list[Line]) -> bool:
+        return (
+            not continued
+            and bool(unit.unit_label)
+            and len(batch) == 1
+            and batch[0].text.startswith(unit.unit_label)
+        )
+
+    for idx, line in enumerate(expanded):
+        # Detect start of a Markdown table block (header row + separator row)
+        if (
+            _is_table_line(line.text)
+            and idx + 1 < len(expanded)
+            and _is_table_separator(expanded[idx + 1].text)
+        ):
+            active_table_header = [line, expanded[idx + 1]]
+            table_body_start_idx = idx + 2
+            # Collect the full table block to check if pre-flushing prose keeps the table intact
+            # or avoids splitting off an orphaned header/separator with zero data rows.
+            end_idx = idx + 2
+            while end_idx < len(expanded) and _is_table_line(expanded[end_idx].text):
+                end_idx += 1
+            table_block = expanded[idx:end_idx]
+            min_table_prefix = expanded[idx : min(end_idx, idx + 3)]
+            if (
+                current
+                and not _is_only_unit_heading(current)
+                and not _is_table_line(current[-1].text)
+                and (
+                    (
+                        not fits(current + table_block, is_continued=continued)
+                        and fits(table_block, is_continued=True)
+                    )
+                    or not fits(current + min_table_prefix, is_continued=continued)
+                )
+            ):
+                flush(current)
+                continued = True
+                current = []
+        elif not _is_table_line(line.text):
+            active_table_header = []
+            table_body_start_idx = -1
+
         if current and not fits(current + [line], is_continued=continued):
+            # Inside a Markdown table body: repeat table header + separator on continuation chunks.
+            if active_table_header and _is_table_line(line.text) and idx >= table_body_start_idx:
+                flush(current)
+                continued = True
+                if fits(active_table_header + [line], is_continued=True):
+                    current = list(active_table_header)
+                else:
+                    current = []
             # If the incoming line itself begins a numbered sub-item, flush current intact
             # and start cleanly at the new sub-item without overlap.
-            if SUBITEM_RE.match(line.text):
+            elif SUBITEM_RE.match(line.text):
                 flush(current)
                 continued = True
                 current = []
@@ -652,6 +723,8 @@ def _overlap_tail(lines: list[Line], overlap_tokens: int) -> list[Line]:
         return []
     tail: list[Line] = []
     for line in reversed(lines[1:]):  # never carry over the whole chunk
+        if _is_table_line(line.text):
+            break
         candidate = [line] + tail
         if _count_raw_tokens("\n".join(item.text for item in candidate)) > overlap_tokens:
             break
