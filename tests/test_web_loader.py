@@ -120,6 +120,8 @@ class TestSSRFAndURLValidation:
             "https://user:pass@www.sgcobac.org/reglements",
             "https://www.sgcobac.org:99999/reglements",
             "https://www.sgcobac.org:abc/reglements",
+            "http://[::1",
+            "https://www.sgcobac.org?" + ("a" * 2024),
         ],
     )
     def test_rejects_invalid_scheme_or_credentials(self, bad_url: str):
@@ -144,6 +146,10 @@ class TestSSRFAndURLValidation:
             "http://192.168.1.10/router",
             "http://169.254.169.254/latest/meta-data/",
             "http://[::ffff:127.0.0.1]/secret",
+            "http://[2002:7f00:1::1]/secret",
+            "http://[2002:a9fe:a9fe::1]/latest/meta-data/",
+            "http://[2001:0000:4136:e378:8000:63bf:3fff:fdd2]/teredo",
+            "http://[2001:0000:5ef5:79fd:0000:0000:80ff:fffe]/teredo-loopback",
             "http://internal.corp.local/secret",
             "http://metadata.evil.test/latest/meta-data/",
         ],
@@ -227,6 +233,89 @@ class TestRobotsAndPDFDiscovery:
     def test_discover_pdf_links_stays_same_host_and_deduplicates(self):
         links = discover_pdf_links(SAMPLE_HTML, "https://www.sgcobac.org/reglements/r-2016-01")
         assert links == ["https://www.sgcobac.org/docs/cobac-r-2016-01.pdf"]
+
+    def test_discover_pdf_links_skips_malformed_bracketed_href(self):
+        html = (
+            '<html><body>'
+            '<a href="http://[invalid/bad.pdf">Bad</a>'
+            '<a href="/docs/valid.pdf">Good</a>'
+            '</body></html>'
+        )
+        links = discover_pdf_links(html, "https://www.sgcobac.org/reglements/r-2016-01")
+        assert links == ["https://www.sgcobac.org/docs/valid.pdf"]
+
+    def test_default_http_client_disables_trust_env(self):
+        with WebLoader(delay_seconds=0.0) as loader:
+            assert loader._client._trust_env is False
+
+    def test_robots_huge_crawl_delay_does_not_overflow(self, tmp_path, db_session):
+        sleep_calls: list[float] = []
+        huge_delay = "9" * 400
+        routes = {
+            "https://www.sgcobac.org/robots.txt": (
+                200,
+                {"content-type": "text/plain"},
+                f"User-agent: *\nCrawl-delay: {huge_delay}\nAllow: /\n".encode(),
+            ),
+            "https://www.sgcobac.org/reglements/r-2016-01": (
+                200,
+                {"content-type": "text/html; charset=utf-8"},
+                SAMPLE_HTML.encode("utf-8"),
+            ),
+        }
+        client = httpx.Client(transport=_make_transport(routes))
+        loader = WebLoader(
+            http_client=client,
+            resolver=_public_dns_resolver,
+            delay_seconds=0.1,
+            sleep_fn=sleep_calls.append,
+        )
+        loader.ingest_url(
+            db_session,
+            LocalStorage(tmp_path),
+            FakeEmbedding(),
+            "https://www.sgcobac.org/reglements/r-2016-01",
+            discover_pdfs=False,
+        )
+        assert sleep_calls == [MAX_CRAWL_DELAY_SECONDS]
+
+    def test_discovered_pdf_cross_host_redirect_is_blocked(self, tmp_path, db_session):
+        storage = LocalStorage(tmp_path)
+        routes = {
+            "https://www.sgcobac.org/robots.txt": (404, {}, b""),
+            "https://www.beac.int/robots.txt": (404, {}, b""),
+            "https://www.sgcobac.org/reglements/r-2016-01": (
+                200,
+                {"content-type": "text/html; charset=utf-8"},
+                SAMPLE_HTML.encode("utf-8"),
+            ),
+            "https://www.sgcobac.org/docs/cobac-r-2016-01.pdf": (
+                302,
+                {"location": "https://www.beac.int/other.pdf"},
+                b"",
+            ),
+            "https://www.beac.int/other.pdf": (
+                200,
+                {"content-type": "application/pdf"},
+                SAMPLE_PDF_BYTES,
+            ),
+        }
+        client = httpx.Client(transport=_make_transport(routes))
+        loader = WebLoader(http_client=client, resolver=_public_dns_resolver, delay_seconds=0.0)
+        p1, p2 = _make_pdf_pipeline_patches()
+        with p1, p2:
+            result = loader.ingest_url(
+                db_session,
+                storage,
+                FakeEmbedding(),
+                "https://www.sgcobac.org/reglements/r-2016-01",
+                issuer="COBAC",
+                discover_pdfs=True,
+            )
+
+        assert result.ingested == ["https://www.sgcobac.org/reglements/r-2016-01"]
+        assert result.failed == ["https://www.sgcobac.org/docs/cobac-r-2016-01.pdf"]
+        assert db_session.scalar(select(func.count()).select_from(Document)) == 1
 
     def test_polite_delay_invoked_between_requests(self, tmp_path, db_session):
         sleep_calls: list[float] = []
@@ -490,7 +579,7 @@ class TestWebLoaderIngestionAndDeduplication:
                 issuer="COBAC",
             )
 
-        assert result.ingested == ["cobac-r-2016-01.pdf"]
+        assert result.ingested == ["https://www.sgcobac.org/docs/cobac-r-2016-01.pdf"]
         doc = db_session.scalar(select(Document))
         assert doc is not None
         assert doc.source_url == "https://www.sgcobac.org/docs/cobac-r-2016-01.pdf"
@@ -686,8 +775,37 @@ class TestWebIngestEndpoint:
             resp = client.post("/api/v1/ingest/web", json={"url": "https://www.sgcobac.org/broken"})
 
         assert resp.status_code == 502
+        audit_row = db_session.scalar(
+            select(AuditLog).where(AuditLog.action == "web_ingest_failed").order_by(AuditLog.id.desc())
+        )
+        assert audit_row is not None
+        assert audit_row.target_type == "web_source"
+        assert audit_row.detail["reason"] == "fetch_error"
 
-    def test_web_ingested_document_streams_as_plain_text(self, client, tmp_path, db_session):
+    def test_endpoint_rejects_malformed_ipv6_url_with_400(self, client, tmp_path, db_session):
+        app.dependency_overrides[get_session] = lambda: db_session
+        app.dependency_overrides[get_storage] = lambda: LocalStorage(tmp_path)
+        app.dependency_overrides[get_embedding_model] = lambda: FakeEmbedding()
+        app.dependency_overrides[require_admin] = lambda: SimpleNamespace(id=1, role="admin")
+
+        resp = client.post("/api/v1/ingest/web", json={"url": "http://[::1"})
+        assert resp.status_code == 400
+
+    def test_endpoint_caps_max_pdfs_at_20(self, client, tmp_path):
+        app.dependency_overrides[get_session] = lambda: MagicMock()
+        app.dependency_overrides[get_storage] = lambda: LocalStorage(tmp_path)
+        app.dependency_overrides[get_embedding_model] = lambda: FakeEmbedding()
+        app.dependency_overrides[require_admin] = lambda: SimpleNamespace(id=1, role="admin")
+
+        resp = client.post(
+            "/api/v1/ingest/web",
+            json={"url": "https://www.sgcobac.org/page", "max_pdfs": 21},
+        )
+        assert resp.status_code == 422
+
+    def test_web_ingested_document_exposes_provenance_and_streams_as_plain_text(
+        self, client, tmp_path, db_session
+    ):
         storage = LocalStorage(tmp_path)
         routes = {
             "https://www.sgcobac.org/robots.txt": (404, {}, b""),
@@ -715,6 +833,13 @@ class TestWebIngestEndpoint:
         app.dependency_overrides[get_session] = lambda: db_session
         app.dependency_overrides[get_storage] = lambda: storage
         app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(id=1, role="user")
+
+        detail_resp = client.get(f"/api/v1/documents/{doc.id}")
+        assert detail_resp.status_code == 200
+        detail_body = detail_resp.json()
+        assert detail_body["source_url"] == "https://www.sgcobac.org/reglements/r-2016-01"
+        assert detail_body["fetched_at"] is not None
+        assert "storage_key" not in detail_body
 
         resp = client.get(f"/api/v1/documents/{doc.id}/file")
         assert resp.status_code == 200
