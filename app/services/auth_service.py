@@ -50,7 +50,7 @@ def audit(
             user_id=user_id,
             action=action,
             target_type=target_type,
-            target_id=target_id,
+            target_id=target_id[:255] if target_id else None,
             ip=client_ip(request),
             user_agent=agent[:255] if agent else None,
             detail=detail,

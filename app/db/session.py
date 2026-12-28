@@ -1,4 +1,4 @@
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from functools import lru_cache
 
 from sqlalchemy import Engine, create_engine
@@ -19,3 +19,8 @@ def get_session() -> Iterator[Session]:
     """FastAPI dependency: one database session per request, always closed afterwards."""
     with Session(get_engine()) as session:
         yield session
+
+
+def get_session_factory() -> Callable[[], Session]:
+    """FastAPI dependency: factory for opening an independent DB session in background tasks."""
+    return lambda: Session(get_engine())
