@@ -28,6 +28,11 @@ class Settings(BaseSettings):
     MIN_SCORE: float = 0.78
     MAX_UPLOAD_MB: int = 25
 
+    OCR_ENABLED: bool = False
+    OCR_MIN_CHARS_PER_PAGE: int = Field(default=40, ge=0)
+    OCR_LANGUAGE: str = "fra"
+    OCR_TIMEOUT_SECONDS: int = Field(default=120, ge=1)
+
     DATABASE_URL: str | None = None
 
     SECRET_KEY: str = Field(min_length=32)
