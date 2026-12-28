@@ -9,7 +9,7 @@ from app.services.embedding import EmbeddingModel
 from app.services.generator import Generator
 from app.services.rag_service import RAGService
 from app.services.retriever import Retriever
-from app.services.storage import LocalStorage
+from app.services.storage import Storage, build_storage
 
 
 @lru_cache
@@ -18,8 +18,8 @@ def get_embedding_model() -> EmbeddingModel:
 
 
 @lru_cache
-def get_storage() -> LocalStorage:
-    return LocalStorage(settings.STORAGE_DIR)
+def get_storage() -> Storage:
+    return build_storage(settings)
 
 
 @lru_cache
