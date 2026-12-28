@@ -18,6 +18,7 @@ from app.db.models import Document
 from app.schemas.documents import DocumentStatusLiteral
 from app.services.chunking import chunk_pages
 from app.services.loader import extract_pages
+from app.services.ocr_service import run_ocr_if_needed
 from app.services.storage import Storage
 
 logger = logging.getLogger("uvicorn.error")
@@ -74,7 +75,8 @@ def ingest_pdf(session: Session, storage: Storage, embedding_model, filename: st
         with tempfile.TemporaryDirectory() as tmp:
             pdf_path = Path(tmp) / safe_name  # keeps the real file name as the citation source
             pdf_path.write_bytes(data)
-            pages = extract_pages(pdf_path)
+            ocr_path = run_ocr_if_needed(pdf_path)
+            pages = extract_pages(ocr_path)
         chunks = chunk_pages(pages)
         if not chunks:
             return IngestResult(IngestOutcome.FAILED, reason="no extractable text (scanned PDF?)")
