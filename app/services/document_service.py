@@ -5,7 +5,7 @@ import re
 import tempfile
 from collections.abc import Iterator
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from enum import Enum
 from pathlib import Path
 from typing import get_args
@@ -100,6 +100,9 @@ def ingest_pdf(
     data: bytes,
     *,
     batch_size: int | None = None,
+    source_url: str | None = None,
+    fetched_at: datetime | None = None,
+    issuer: str | None = None,
 ) -> IngestResult:
     """Store one PDF: original file in storage, document and chunks (text + vectors) in the
     database, written in a single transaction."""
@@ -139,6 +142,9 @@ def ingest_pdf(
             storage_key=key,
             size_bytes=len(data),
             page_count=max(p.page_number for p in pages),
+            issuer=issuer.strip() if issuer and issuer.strip() else None,
+            source_url=source_url,
+            fetched_at=fetched_at,
         )
         session.add(document)
         session.flush()  # gives the document its id
