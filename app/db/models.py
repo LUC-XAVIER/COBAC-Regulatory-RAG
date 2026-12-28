@@ -14,6 +14,7 @@ from sqlalchemy import (
     Text,
     false,
     func,
+    text,
     true,
 )
 from sqlalchemy.dialects.postgresql import JSONB, TSVECTOR
@@ -50,6 +51,8 @@ class Document(Base):
     # status: in_force | amended | abrogated | unknown
     language: Mapped[str] = mapped_column(String(5), default="fr", server_default="fr")
     page_count: Mapped[int] = mapped_column(default=0, server_default="0")
+    source_url: Mapped[str | None] = mapped_column(String(2048))
+    fetched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     chunks: Mapped[list["Chunk"]] = relationship(
@@ -171,3 +174,52 @@ class AuditLog(Base):
     ip: Mapped[str | None] = mapped_column(String(45))
     user_agent: Mapped[str | None] = mapped_column(String(255))
     detail = mapped_column(JSONB)
+
+
+# --------------------------------------------------------------- ingestion
+
+
+class IngestJob(Base):
+    """Tracks asynchronous batch PDF and web-crawl ingestion jobs with per-file progress."""
+
+    __tablename__ = "ingest_jobs"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    job_type: Mapped[str] = mapped_column(String(20), default="pdf_batch", server_default="pdf_batch")
+    status: Mapped[str] = mapped_column(String(20), default="queued", server_default="queued", index=True)
+    created_by: Mapped[int | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), index=True)
+    total_files: Mapped[int] = mapped_column(default=0, server_default="0")
+    processed_files: Mapped[int] = mapped_column(default=0, server_default="0")
+    ingested_count: Mapped[int] = mapped_column(default=0, server_default="0")
+    skipped_count: Mapped[int] = mapped_column(default=0, server_default="0")
+    failed_count: Mapped[int] = mapped_column(default=0, server_default="0")
+    total_chunks: Mapped[int] = mapped_column(default=0, server_default="0")
+    file_results: Mapped[list[dict]] = mapped_column(JSONB, default=list, server_default=text("'[]'::jsonb"))
+    error_message: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    creator: Mapped[User | None] = relationship(foreign_keys=[created_by])
+
+    __table_args__ = (
+        CheckConstraint("job_type IN ('pdf_batch', 'web_crawl')", name="ck_ingest_jobs_type"),
+        CheckConstraint(
+            "status IN ('queued', 'running', 'completed', 'partial', 'failed')",
+            name="ck_ingest_jobs_status",
+        ),
+    )
+
+
+class WebSource(Base):
+    """Registered official regulatory websites (COBAC, BEAC, CEMAC) for polite web ingestion."""
+
+    __tablename__ = "web_sources"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(200))
+    base_url: Mapped[str] = mapped_column(String(2048), unique=True)
+    issuer: Mapped[str | None] = mapped_column(String(50))
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())
+    last_crawled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
