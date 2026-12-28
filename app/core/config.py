@@ -15,6 +15,7 @@ class Settings(BaseSettings):
 
     EMBEDDING_DIM: int
     EMBEDDING_MODEL: str
+    # Deprecated: superseded by MAX_TOKENS / OVERLAP_TOKENS in Chunking v2 (kept for .env backwards compatibility).
     MAX_CHARS: int = 1800
     OVERLAP_CHARS: int = 200
     MAX_TOKENS: int = Field(default=440, ge=32, le=500)
