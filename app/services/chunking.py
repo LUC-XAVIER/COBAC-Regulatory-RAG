@@ -664,6 +664,8 @@ def _pack(unit: _Unit, *, max_tokens: int, overlap_tokens: int) -> list[Chunk]:
                 continued = True
                 current = []
         elif not _is_table_line(line.text):
+            # Note: an oversized single table row split by _split_oversized_line will also
+            # lose leading/trailing '|' and reset active_table_header for subsequent rows.
             active_table_header = []
             table_body_start_idx = -1
 
