@@ -4,8 +4,9 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
+from pydantic import ValidationError
 
-from app.core.config import settings
+from app.core.config import Settings, settings
 from app.services.chunking import chunk_pages, count_tokens
 from app.services.document_service import IngestOutcome, ingest_pdf
 from app.services.loader import PageText, extract_pages, format_table_markdown
@@ -155,8 +156,29 @@ class FakeEmbedding:
 
 
 def test_ocr_config_defaults():
-    assert settings.OCR_ENABLED is False
-    assert settings.OCR_MIN_CHARS_PER_PAGE == 40
+    assert Settings.model_fields["OCR_ENABLED"].default is False
+    assert Settings.model_fields["OCR_MIN_CHARS_PER_PAGE"].default == 40
+    assert Settings.model_fields["OCR_LANGUAGE"].default == "fra"
+    assert Settings.model_fields["OCR_TIMEOUT_SECONDS"].default == 120
+
+
+def test_ocr_language_validation_rejects_invalid_values():
+    base_kwargs = {
+        "EMBEDDING_DIM": 384,
+        "EMBEDDING_MODEL": "intfloat/multilingual-e5-small",
+        "NVIDIA_API_KEY": "test-key",
+        "NVIDIA_BASE_URL": "https://example.com/v1",
+        "NVIDIA_MODEL": "test-model",
+        "SECRET_KEY": "a" * 32,
+        "AUDIT_HMAC_KEY": "b" * 32,
+    }
+    assert Settings(**base_kwargs, OCR_LANGUAGE="fra+eng").OCR_LANGUAGE == "fra+eng"
+    try:
+        Settings(**base_kwargs, OCR_LANGUAGE="--malicious")
+    except ValidationError:
+        pass
+    else:
+        raise AssertionError("Expected ValidationError for invalid OCR_LANGUAGE")
 
 
 # ---------------------------------------------------------------------------
@@ -184,6 +206,38 @@ def test_format_table_markdown_ignores_degenerate_single_cell_box():
     assert format_table_markdown([["Titre encadre"]]) == ""
     assert format_table_markdown([]) == ""
     assert format_table_markdown([[None, ""]]) == ""
+
+
+def test_format_table_markdown_rejects_two_column_prose_layout():
+    long_fr = (
+        "Les etablissements de microfinance assujettis au present reglement doivent respecter "
+        "en permanence les normes prudentielles de solvabilite, de liquidite et de division des risques "
+        "fixees par la Commission Bancaire de l'Afrique Centrale."
+    )
+    long_en = (
+        "Microfinance institutions subject to this regulation must continuously comply with "
+        "prudential solvency, liquidity, and risk-diversification standards established by the "
+        "Central African Banking Commission."
+    )
+    assert format_table_markdown([[long_fr, long_en], [long_fr, long_en]]) == ""
+
+
+def test_extract_pages_falls_back_to_plain_text_when_table_detection_raises(tmp_path, caplog):
+    pdf_path = _make_text_pdf(
+        tmp_path,
+        ["Article 1 : Texte lisible malgre une erreur de detection de tableau."],
+        "fallback.pdf",
+    )
+
+    with (
+        patch("pdfplumber.page.Page.find_tables", side_effect=RuntimeError("bad ruling")),
+        caplog.at_level("WARNING"),
+    ):
+        pages = extract_pages(pdf_path)
+
+    assert len(pages) == 1
+    assert "Article 1 : Texte lisible" in pages[0].text
+    assert any("table extraction failed" in rec.message.lower() for rec in caplog.records)
 
 
 def test_extract_pages_renders_embedded_table_as_markdown_without_duplication(tmp_path):
@@ -296,7 +350,7 @@ def test_markdown_table_separator_not_stripped_as_repeated_header_across_pages()
 
 
 def test_large_markdown_table_repeats_header_when_split_across_chunks():
-    header = "| Poste | Ponderation | Observation |\n| --- | --- |"
+    header = "| Poste | Ponderation | Observation |\n| --- | --- | --- |"
     rows = [
         f"| Creance souveraine categorie {i} sur etablissement CEMAC | {i % 100}% | Norme prudentielle {i} |"
         for i in range(40)
@@ -308,7 +362,7 @@ def test_large_markdown_table_repeats_header_when_split_across_chunks():
     for chunk in chunks:
         assert count_tokens(chunk.text) <= 160
         assert "| Poste | Ponderation | Observation |" in chunk.text
-        assert "| --- | --- |" in chunk.text
+        assert "| --- | --- | --- |" in chunk.text
 
 
 def test_prose_followed_by_large_table_near_token_boundary_has_no_duplicate_or_orphan_headers():
@@ -366,6 +420,19 @@ def test_needs_ocr_detects_scanned_and_sparse_pdfs(tmp_path):
     assert needs_ocr(digital, min_chars_per_page=40) is False
 
 
+def test_needs_ocr_detects_mixed_digital_and_scanned_pages(tmp_path):
+    # Page 1 has > 200 chars so the whole-document average is > 50 chars/page,
+    # yet 3 out of 4 pages (75%) are blank scans and still require OCR.
+    dense_page = "\n".join(
+        _draw_text(50, 740 - 18 * i, f"Article {i} : Disposition reglementaire detaillee de la COBAC.")
+        for i in range(6)
+    )
+    mixed = tmp_path / "mixed_scan.pdf"
+    mixed.write_bytes(_build_pdf_bytes([dense_page, "", "", ""]))
+
+    assert needs_ocr(mixed, min_chars_per_page=40) is True
+
+
 def test_run_ocr_if_needed_noop_when_disabled(tmp_path, monkeypatch):
     scanned = _make_blank_pdf(tmp_path)
     monkeypatch.setattr(settings, "OCR_ENABLED", False)
@@ -416,6 +483,9 @@ def test_run_ocr_if_needed_runs_ocrmypdf_and_preserves_filename(tmp_path, monkey
 
     def fake_subprocess_run(cmd, **kwargs):
         assert kwargs.get("shell", False) is False
+        assert "--skip-text" in cmd
+        lang_idx = cmd.index("--language")
+        assert cmd[lang_idx + 1] == settings.OCR_LANGUAGE
         assert "--" in cmd
         out_path = Path(cmd[-1])
         out_path.write_bytes(readable.read_bytes())
