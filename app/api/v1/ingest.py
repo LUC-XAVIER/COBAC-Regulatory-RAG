@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from typing import Annotated
 
 from fastapi import (
@@ -16,7 +17,7 @@ from sqlalchemy.orm import Session
 from app.api.auth_deps import require_admin
 from app.core.config import settings
 from app.db.models import User
-from app.db.session import get_session
+from app.db.session import get_session, get_session_factory
 from app.dependencies import get_embedding_model, get_storage
 from app.schemas.ingest import (
     IngestJobAcceptedResponse,
@@ -26,7 +27,8 @@ from app.schemas.ingest import (
     Status,
 )
 from app.services.auth_service import audit
-from app.services.document_service import IngestOutcome, ingest_pdf
+from app.services.document_service import IngestOutcome, ingest_pdf, sanitize_filename
+from app.services.embedding import EmbeddingModel
 from app.services.ingest_job_service import (
     QueuedFile,
     create_ingest_job,
@@ -34,26 +36,44 @@ from app.services.ingest_job_service import (
     run_ingest_job_in_new_session,
 )
 from app.services.rate_limit import build_rate_limiter, rate_limit_key
+from app.services.storage import Storage
 
 router = APIRouter()
 
 ingest_limiter = build_rate_limiter(limit=settings.INGEST_RATE_LIMIT_PER_HOUR, window_seconds=3600)
 
 
-def _run_background_ingest_job(job_id: int, queued_files: list[QueuedFile], storage, embedding_model) -> None:
-    run_ingest_job_in_new_session(job_id, queued_files, storage, embedding_model)
+def _run_background_ingest_job(
+    job_id: int,
+    queued_files: list[QueuedFile],
+    storage: Storage,
+    embedding_model: EmbeddingModel,
+    session_factory: Callable[[], Session] | None = None,
+) -> None:
+    run_ingest_job_in_new_session(
+        job_id,
+        queued_files,
+        storage,
+        embedding_model,
+        session_factory=session_factory,
+    )
 
 
 # Only administrators add documents to the library.
 # Plain "def": reading, embedding and saving block, so FastAPI runs this in a thread pool.
-@router.post("/ingest", response_model=IngestResponse | IngestJobAcceptedResponse)
+@router.post(
+    "/ingest",
+    response_model=IngestResponse,
+    responses={202: {"model": IngestJobAcceptedResponse}},
+)
 def ingest(
     request: Request,
     background_tasks: BackgroundTasks,
     files: Annotated[list[UploadFile], File(...)],
     session: Annotated[Session, Depends(get_session)],
-    storage: Annotated[object, Depends(get_storage)],
-    embedding_model: Annotated[object, Depends(get_embedding_model)],
+    session_factory: Annotated[Callable[[], Session], Depends(get_session_factory)],
+    storage: Annotated[Storage, Depends(get_storage)],
+    embedding_model: Annotated[EmbeddingModel, Depends(get_embedding_model)],
     user: Annotated[User, Depends(require_admin)],
     async_mode: Annotated[bool | None, Query(alias="async")] = None,
 ):
@@ -85,9 +105,11 @@ def ingest(
     use_async = async_mode if async_mode is not None else len(files) > 1
 
     if use_async:
+        max_batch_bytes = settings.MAX_INGEST_BATCH_MB * 1024 * 1024
+        cumulative_bytes = 0
         queued_files: list[QueuedFile] = []
         for upload in files:
-            name = upload.filename or "unknown"
+            name = sanitize_filename(upload.filename or "unknown")
             if not name.lower().endswith(".pdf"):
                 queued_files.append(QueuedFile(filename=name, data=b"", pre_failed_reason="not a PDF file"))
                 continue
@@ -97,6 +119,12 @@ def ingest(
                     QueuedFile(filename=name, data=b"", pre_failed_reason="file exceeds maximum upload size")
                 )
                 continue
+            cumulative_bytes += len(data)
+            if cumulative_bytes > max_batch_bytes:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"Batch upload exceeds maximum total size of {settings.MAX_INGEST_BATCH_MB} MB.",
+                )
             queued_files.append(QueuedFile(filename=name, data=data))
 
         job = create_ingest_job(session, created_by=user.id, total_files=len(queued_files))
@@ -111,7 +139,14 @@ def ingest(
         )
         session.commit()
 
-        background_tasks.add_task(_run_background_ingest_job, job.id, queued_files, storage, embedding_model)
+        background_tasks.add_task(
+            _run_background_ingest_job,
+            job.id,
+            queued_files,
+            storage,
+            embedding_model,
+            session_factory,
+        )
         payload = IngestJobAcceptedResponse(
             job_id=job.id,
             status=IngestJobStatus(job.status),
@@ -126,7 +161,7 @@ def ingest(
     total_chunks = 0
 
     for upload in files:
-        name = upload.filename or "unknown"
+        name = sanitize_filename(upload.filename or "unknown")
         if not name.lower().endswith(".pdf"):
             failed.append(name)
             continue
@@ -166,7 +201,7 @@ def ingest(
 def get_ingest_job_status(
     job_id: int,
     session: Annotated[Session, Depends(get_session)],
-    user: Annotated[User, Depends(require_admin)],
+    _user: Annotated[User, Depends(require_admin)],
 ):
     job = get_ingest_job(session, job_id)
     if job is None:
