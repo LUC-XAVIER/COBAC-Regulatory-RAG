@@ -23,7 +23,13 @@ from app.services.ingest_job_service import (
     run_ingest_job_in_new_session,
 )
 from app.services.loader import PageText
-from app.services.storage import LocalStorage, S3Storage, Storage, build_storage
+from app.services.storage import (
+    LocalStorage,
+    S3Storage,
+    Storage,
+    _is_not_found_error,
+    build_storage,
+)
 
 PDF_A = b"%PDF-1.4 fake pdf content A"
 PDF_B = b"%PDF-1.4 fake pdf content B"
@@ -145,6 +151,50 @@ class TestS3Storage:
     def test_invalid_prefix_rejected(self):
         with pytest.raises(ValueError, match="Invalid storage key"):
             S3Storage(bucket="cobac-bucket", prefix="../escape", client=FakeS3Client())
+
+    def test_no_such_bucket_is_not_masked_as_file_not_found(self):
+        class MissingBucketClient(FakeS3Client):
+            def get_object(self, *, Bucket: str, Key: str):
+                raise FakeClientError("NoSuchBucket", 404)
+
+            def head_object(self, *, Bucket: str, Key: str):
+                raise FakeClientError("NoSuchBucket", 404)
+
+        storage = S3Storage(bucket="missing-bucket", client=MissingBucketClient())
+        assert _is_not_found_error(FakeClientError("NoSuchBucket", 404)) is False
+        assert _is_not_found_error(FakeClientError("NoSuchKey", 404)) is True
+        with pytest.raises(FakeClientError, match="NoSuchBucket"):
+            storage.open("documents/a.pdf")
+        with pytest.raises(FakeClientError, match="NoSuchBucket"):
+            storage.exists("documents/a.pdf")
+
+    def test_s3_storage_forwards_path_style_config_to_boto3(self):
+        captured: dict = {}
+
+        class FakeBoto3:
+            @staticmethod
+            def client(service_name, **kwargs):
+                captured["service_name"] = service_name
+                captured.update(kwargs)
+                return FakeS3Client()
+
+        class FakeConfig:
+            def __init__(self, **kwargs):
+                self.kwargs = kwargs
+
+        with (
+            patch.dict("sys.modules", {"boto3": FakeBoto3, "botocore.config": SimpleNamespace(Config=FakeConfig)}),
+        ):
+            S3Storage(
+                bucket="cobac-bucket",
+                endpoint_url="http://minio.local:9000",
+                force_path_style=True,
+            )
+
+        assert captured["service_name"] == "s3"
+        assert captured["endpoint_url"] == "http://minio.local:9000"
+        assert isinstance(captured["config"], FakeConfig)
+        assert captured["config"].kwargs == {"s3": {"addressing_style": "path"}}
 
     @pytest.mark.parametrize(
         "bad_key",
@@ -389,6 +439,91 @@ class TestIngestJobService:
         db_session.refresh(job)
         assert job.status == "failed"
 
+    def test_job_records_duplicate_outcome_and_audit_log(self, db_session, tmp_path):
+        admin = _create_user(db_session, email="dup-admin@bank.cm", role="admin")
+        storage = LocalStorage(tmp_path)
+        embedder = RecordingEmbedding()
+
+        pages = [PageText(source="dup.pdf", page_number=1, text="Article 1")]
+        chunks = [Chunk(text="Article 1", source="dup.pdf", page=1, heading="Article 1", doc_title="Dup")]
+
+        job = create_ingest_job(db_session, created_by=admin.id, total_files=2)
+        files = [
+            QueuedFile(filename="dup1.pdf", data=PDF_A),
+            QueuedFile(filename="dup2.pdf", data=PDF_A),
+        ]
+        with (
+            patch("app.services.document_service.extract_pages", return_value=pages),
+            patch("app.services.document_service.chunk_pages", return_value=chunks),
+        ):
+            process_ingest_job(db_session, job.id, files, storage, embedder)
+
+        db_session.refresh(job)
+        assert job.status == "completed"
+        assert job.ingested_count == 1
+        assert job.skipped_count == 1
+        assert job.failed_count == 0
+        actions = set(db_session.scalars(select(AuditLog.action)).all())
+        assert "document_skipped" in actions
+
+    def test_overlong_filename_is_clamped_and_does_not_abort_batch(self, db_session, tmp_path):
+        admin = _create_user(db_session, email="longname-admin@bank.cm", role="admin")
+        storage = LocalStorage(tmp_path)
+        embedder = RecordingEmbedding()
+
+        long_name = ("a" * 300) + ".pdf"
+        pages = [PageText(source="ok.pdf", page_number=1, text="Article 1")]
+        chunks = [Chunk(text="Article 1", source="ok.pdf", page=1, heading="Article 1", doc_title="Doc")]
+
+        job = create_ingest_job(db_session, created_by=admin.id, total_files=2)
+        files = [
+            QueuedFile(filename=long_name, data=PDF_A),
+            QueuedFile(filename="second.pdf", data=PDF_B),
+        ]
+        with (
+            patch("app.services.document_service.extract_pages", return_value=pages),
+            patch("app.services.document_service.chunk_pages", return_value=chunks),
+        ):
+            process_ingest_job(db_session, job.id, files, storage, embedder)
+
+        db_session.refresh(job)
+        assert job.status == "completed"
+        assert job.processed_files == 2
+        assert job.ingested_count == 2
+        assert len(job.file_results[0]["filename"]) <= 255
+        assert job.file_results[0]["filename"].endswith(".pdf")
+
+    def test_embed_passages_forwards_configured_batch_size_over_32(self, db_session, tmp_path):
+        admin = _create_user(db_session, email="batch64-admin@bank.cm", role="admin")
+        storage = LocalStorage(tmp_path)
+        received_batch_sizes: list[int] = []
+
+        class BatchAwareEmbedding:
+            def embed_passages(self, texts: list[str], batch_size: int = 32) -> np.ndarray:
+                received_batch_sizes.append(batch_size)
+                v = np.ones((len(texts), settings.EMBEDDING_DIM), dtype="float32")
+                return v / np.linalg.norm(v, axis=1, keepdims=True)
+
+        chunks = [
+            Chunk(text=f"Art {i}", source="big.pdf", page=1, heading=f"Art {i}", doc_title="Big")
+            for i in range(50)
+        ]
+        pages = [PageText(source="big.pdf", page_number=1, text="Art 1")]
+        job = create_ingest_job(db_session, created_by=admin.id, total_files=1)
+        with (
+            patch("app.services.document_service.extract_pages", return_value=pages),
+            patch("app.services.document_service.chunk_pages", return_value=chunks),
+        ):
+            process_ingest_job(
+                db_session, job.id, [QueuedFile(filename="big.pdf", data=PDF_A)], storage, BatchAwareEmbedding(), batch_size=64
+            )
+
+        assert received_batch_sizes == [64]
+
+    def test_background_worker_default_session_factory_guarded_in_tests(self, tmp_path):
+        with pytest.raises(RuntimeError, match="live DB"):
+            run_ingest_job_in_new_session(1, [], LocalStorage(tmp_path), RecordingEmbedding())
+
 
 # ----------------------------------------------------------- Async HTTP Routes
 
@@ -553,3 +688,83 @@ class TestAsyncIngestEndpoints:
         )
         assert resp.status_code == 400
         assert "maximum 1" in resp.json()["detail"]
+
+    def test_rejects_batch_exceeding_max_ingest_batch_mb(self, client, db_session, tmp_path, monkeypatch):
+        admin = _create_user(db_session, email="mbcap-admin@bank.cm", role="admin")
+        monkeypatch.setattr(settings, "MAX_INGEST_BATCH_MB", 1)
+        app.dependency_overrides[get_session] = lambda: db_session
+        app.dependency_overrides[get_storage] = lambda: LocalStorage(tmp_path)
+        app.dependency_overrides[get_embedding_model] = lambda: RecordingEmbedding()
+        app.dependency_overrides[require_admin] = lambda: admin
+
+        chunk_600kb = b"%PDF-1.4 " + (b"x" * (600 * 1024))
+        resp = client.post(
+            "/api/v1/ingest",
+            files=[
+                ("files", ("a.pdf", io.BytesIO(chunk_600kb), "application/pdf")),
+                ("files", ("b.pdf", io.BytesIO(chunk_600kb), "application/pdf")),
+            ],
+        )
+        assert resp.status_code == 413
+        assert "1 MB" in resp.json()["detail"]
+
+    def test_multi_file_with_async_false_runs_synchronously(self, client, db_session, tmp_path):
+        admin = _create_user(db_session, email="sync-multi@bank.cm", role="admin")
+        app.dependency_overrides[get_session] = lambda: db_session
+        app.dependency_overrides[get_storage] = lambda: LocalStorage(tmp_path)
+        app.dependency_overrides[get_embedding_model] = lambda: RecordingEmbedding()
+        app.dependency_overrides[require_admin] = lambda: admin
+
+        pages = [PageText(source="a.pdf", page_number=1, text="Article 1")]
+        chunks = [Chunk(text="Article 1", source="a.pdf", page=1, heading="Article 1", doc_title="Doc")]
+        with (
+            patch("app.services.document_service.extract_pages", return_value=pages),
+            patch("app.services.document_service.chunk_pages", return_value=chunks),
+        ):
+            resp = client.post(
+                "/api/v1/ingest?async=false",
+                files=[
+                    ("files", ("a.pdf", io.BytesIO(PDF_A), "application/pdf")),
+                    ("files", ("b.pdf", io.BytesIO(PDF_B), "application/pdf")),
+                ],
+            )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["status"] == "success"
+        assert body["ingested"] == ["a.pdf", "b.pdf"]
+        assert body["total_chunks"] == 2
+
+    def test_async_ingest_uses_injected_session_factory_end_to_end(self, client, db_session, tmp_path):
+        from app.db.session import get_session_factory
+
+        admin = _create_user(db_session, email="e2e-factory@bank.cm", role="admin")
+
+        class NonClosingSession:
+            def __enter__(self):
+                return db_session
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        app.dependency_overrides[get_session] = lambda: db_session
+        app.dependency_overrides[get_session_factory] = lambda: NonClosingSession
+        app.dependency_overrides[get_storage] = lambda: LocalStorage(tmp_path)
+        app.dependency_overrides[get_embedding_model] = lambda: RecordingEmbedding()
+        app.dependency_overrides[require_admin] = lambda: admin
+
+        pages = [PageText(source="e2e.pdf", page_number=1, text="Article 1")]
+        chunks = [Chunk(text="Article 1", source="e2e.pdf", page=1, heading="Article 1", doc_title="Doc")]
+        with (
+            patch("app.services.document_service.extract_pages", return_value=pages),
+            patch("app.services.document_service.chunk_pages", return_value=chunks),
+        ):
+            resp = client.post(
+                "/api/v1/ingest?async=true",
+                files=[("files", ("e2e.pdf", io.BytesIO(PDF_A), "application/pdf"))],
+            )
+        assert resp.status_code == 202
+        job_id = resp.json()["job_id"]
+        poll = client.get(f"/api/v1/ingest/jobs/{job_id}")
+        assert poll.status_code == 200
+        assert poll.json()["status"] == "completed"
+        assert poll.json()["ingested_count"] == 1
