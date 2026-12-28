@@ -1,4 +1,5 @@
 import hashlib
+import inspect
 import logging
 import re
 import tempfile
@@ -61,15 +62,33 @@ class IngestResult:
     reason: str = ""
 
 
+def sanitize_filename(filename: str, max_length: int = 255) -> str:
+    """Strip path separators and clamp filename length while preserving the file extension."""
+    cleaned = re.split(r"[\\/]", filename or "")[-1].strip() or "document.pdf"
+    if len(cleaned) <= max_length:
+        return cleaned
+    path = Path(cleaned)
+    suffix = path.suffix if 0 < len(path.suffix) <= 16 else ""
+    stem_budget = max(1, max_length - len(suffix))
+    return f"{path.stem[:stem_budget]}{suffix}"
+
+
 def _embed_passages_batched(embedding_model, texts: list[str], batch_size: int) -> np.ndarray:
     """Embed chunk texts in bounded batches to avoid memory spikes on large PDFs."""
     effective_batch = max(1, batch_size)
+    params = inspect.signature(embedding_model.embed_passages).parameters
+    accepts_batch = "batch_size" in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+    def _call(batch_texts: list[str]) -> np.ndarray:
+        if accepts_batch:
+            return embedding_model.embed_passages(batch_texts, batch_size=effective_batch)
+        return embedding_model.embed_passages(batch_texts)
+
     if len(texts) <= effective_batch:
-        return embedding_model.embed_passages(texts)
-    batches = [
-        embedding_model.embed_passages(texts[i : i + effective_batch])
-        for i in range(0, len(texts), effective_batch)
-    ]
+        return _call(texts)
+    batches = [_call(texts[i : i + effective_batch]) for i in range(0, len(texts), effective_batch)]
     return np.vstack(batches)
 
 
@@ -84,7 +103,7 @@ def ingest_pdf(
 ) -> IngestResult:
     """Store one PDF: original file in storage, document and chunks (text + vectors) in the
     database, written in a single transaction."""
-    safe_name = re.split(r"[\\/]", filename)[-1] or "document.pdf"
+    safe_name = sanitize_filename(filename)
 
     if not data.startswith(b"%PDF-"):
         return IngestResult(IngestOutcome.FAILED, reason="not a PDF file")

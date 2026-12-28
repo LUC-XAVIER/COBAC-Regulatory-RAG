@@ -1,5 +1,4 @@
 import logging
-import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -10,7 +9,12 @@ from app.core.config import settings
 from app.db.models import IngestJob
 from app.db.session import get_engine
 from app.services.auth_service import audit
-from app.services.document_service import IngestOutcome, IngestResult, ingest_pdf
+from app.services.document_service import (
+    IngestOutcome,
+    IngestResult,
+    ingest_pdf,
+    sanitize_filename,
+)
 from app.services.storage import Storage
 
 logger = logging.getLogger("uvicorn.error")
@@ -53,7 +57,7 @@ def get_ingest_job(session: Session, job_id: int) -> IngestJob | None:
 
 
 def _safe_filename(filename: str) -> str:
-    return re.split(r"[\\/]", filename or "unknown")[-1] or "unknown"
+    return sanitize_filename(filename or "unknown")
 
 
 def process_ingest_job(
