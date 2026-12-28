@@ -1,7 +1,7 @@
 from datetime import datetime
 from enum import Enum
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class Status(str, Enum):
@@ -22,6 +22,23 @@ class IngestResponse(BaseModel):
     ingested: list[str]
     skipped: list[str] = []   # files that were already ingested (same content)
     failed: list[str] = []
+    total_chunks: int
+    status: Status
+
+
+class WebIngestRequest(BaseModel):
+    url: str = Field(..., min_length=1, max_length=2048)
+    issuer: str | None = Field(default=None, max_length=50)
+    discover_pdfs: bool = True
+    max_pdfs: int = Field(default=10, ge=0, le=50)
+
+
+class WebIngestResponse(BaseModel):
+    source_url: str
+    ingested: list[str] = []
+    skipped: list[str] = []
+    failed: list[str] = []
+    discovered_pdfs: list[str] = []
     total_chunks: int
     status: Status
 

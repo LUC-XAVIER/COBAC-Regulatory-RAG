@@ -25,6 +25,8 @@ from app.schemas.ingest import (
     IngestJobStatusResponse,
     IngestResponse,
     Status,
+    WebIngestRequest,
+    WebIngestResponse,
 )
 from app.services.auth_service import audit
 from app.services.document_service import IngestOutcome, ingest_pdf, sanitize_filename
@@ -37,6 +39,13 @@ from app.services.ingest_job_service import (
 )
 from app.services.rate_limit import build_rate_limiter, rate_limit_key
 from app.services.storage import Storage
+from app.services.web_loader import (
+    InvalidURLError,
+    RobotsDisallowedError,
+    SSRFBlockedError,
+    WebFetchError,
+    WebLoader,
+)
 
 router = APIRouter()
 
@@ -207,3 +216,116 @@ def get_ingest_job_status(
     if job is None:
         raise HTTPException(status_code=404, detail="Ingest job not found.")
     return IngestJobStatusResponse.model_validate(job)
+
+
+def _build_web_loader() -> WebLoader:
+    return WebLoader()
+
+
+@router.post("/ingest/web", response_model=WebIngestResponse)
+def ingest_web(
+    request: Request,
+    payload: WebIngestRequest,
+    session: Annotated[Session, Depends(get_session)],
+    storage: Annotated[Storage, Depends(get_storage)],
+    embedding_model: Annotated[EmbeddingModel, Depends(get_embedding_model)],
+    user: Annotated[User, Depends(require_admin)],
+):
+    limit_key = rate_limit_key(request, user=user)
+    if not ingest_limiter.allow(limit_key):
+        audit(
+            session,
+            "ingest_rate_limited",
+            request=request,
+            user=user,
+            detail={"reason": "rate_limit_exceeded"},
+        )
+        session.commit()
+        raise HTTPException(
+            status_code=429,
+            detail="Too many ingest requests. Please try again later.",
+            headers={"Retry-After": str(ingest_limiter.retry_after(limit_key))},
+        )
+
+    with _build_web_loader() as loader:
+        try:
+            summary = loader.ingest_url(
+                session,
+                storage,
+                embedding_model,
+                payload.url,
+                issuer=payload.issuer,
+                discover_pdfs=payload.discover_pdfs,
+                max_pdfs=payload.max_pdfs,
+            )
+        except (InvalidURLError, SSRFBlockedError) as exc:
+            audit(
+                session,
+                "web_ingest_blocked",
+                request=request,
+                user=user,
+                target_type="web_source",
+                target_id=payload.url,
+                detail={"reason": "ssrf_or_invalid_url"},
+            )
+            session.commit()
+            raise HTTPException(
+                status_code=400,
+                detail="URL is not allowed (invalid scheme or non-public network address).",
+            ) from exc
+        except RobotsDisallowedError as exc:
+            audit(
+                session,
+                "web_ingest_blocked",
+                request=request,
+                user=user,
+                target_type="web_source",
+                target_id=payload.url,
+                detail={"reason": "robots_disallowed"},
+            )
+            session.commit()
+            raise HTTPException(
+                status_code=403,
+                detail="Crawling this URL is disallowed by robots.txt.",
+            ) from exc
+        except WebFetchError as exc:
+            raise HTTPException(
+                status_code=502,
+                detail="Could not fetch the target URL.",
+            ) from exc
+
+    if summary.failed and (summary.ingested or summary.skipped):
+        status = Status.PARTIAL
+    elif summary.failed:
+        status = Status.FAILURE
+    else:
+        status = Status.SUCCESS
+
+    audit(
+        session,
+        "web_ingested",
+        request=request,
+        user=user,
+        target_type="web_source",
+        target_id=summary.source_url,
+        detail={
+            "source_url": summary.source_url,
+            "issuer": payload.issuer,
+            "ingested_count": len(summary.ingested),
+            "skipped_count": len(summary.skipped),
+            "failed_count": len(summary.failed),
+            "total_chunks": summary.total_chunks,
+            "status": status.value,
+        },
+    )
+    session.commit()
+
+    return WebIngestResponse(
+        source_url=summary.source_url,
+        ingested=summary.ingested,
+        skipped=summary.skipped,
+        failed=summary.failed,
+        discovered_pdfs=summary.discovered_pdfs,
+        total_chunks=summary.total_chunks,
+        status=status,
+    )
