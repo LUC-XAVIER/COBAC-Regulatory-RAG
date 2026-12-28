@@ -30,7 +30,7 @@ class Settings(BaseSettings):
 
     OCR_ENABLED: bool = False
     OCR_MIN_CHARS_PER_PAGE: int = Field(default=40, ge=0)
-    OCR_LANGUAGE: str = "fra"
+    OCR_LANGUAGE: str = Field(default="fra", pattern=r"^[a-z_]+(\+[a-z_]+)*$")
     OCR_TIMEOUT_SECONDS: int = Field(default=120, ge=1)
 
     DATABASE_URL: str | None = None
