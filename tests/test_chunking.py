@@ -11,9 +11,11 @@ def page(n: int, text: str) -> PageText:
 
 
 def test_config_exposes_e5_token_settings():
-    assert settings.MAX_TOKENS == 440
-    assert settings.OVERLAP_TOKENS == 50
-    assert settings.OVERLAP_TOKENS < settings.MAX_TOKENS < 512
+    max_tokens_default = Settings.model_fields["MAX_TOKENS"].default
+    overlap_tokens_default = Settings.model_fields["OVERLAP_TOKENS"].default
+    assert max_tokens_default == 440
+    assert overlap_tokens_default == 50
+    assert overlap_tokens_default < max_tokens_default < 512
 
 
 def test_chunk_has_no_unused_embedding_text_property():

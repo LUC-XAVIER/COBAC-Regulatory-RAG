@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
+import pytest
 from pydantic import ValidationError
 
 from app.core.config import Settings, settings
@@ -173,12 +174,9 @@ def test_ocr_language_validation_rejects_invalid_values():
         "AUDIT_HMAC_KEY": "b" * 32,
     }
     assert Settings(**base_kwargs, OCR_LANGUAGE="fra+eng").OCR_LANGUAGE == "fra+eng"
-    try:
-        Settings(**base_kwargs, OCR_LANGUAGE="--malicious")
-    except ValidationError:
-        pass
-    else:
-        raise AssertionError("Expected ValidationError for invalid OCR_LANGUAGE")
+    for bad in ("--malicious", "fra;rm"):
+        with pytest.raises(ValidationError):
+            Settings(**base_kwargs, OCR_LANGUAGE=bad)
 
 
 # ---------------------------------------------------------------------------
@@ -431,6 +429,33 @@ def test_needs_ocr_detects_mixed_digital_and_scanned_pages(tmp_path):
     mixed.write_bytes(_build_pdf_bytes([dense_page, "", "", ""]))
 
     assert needs_ocr(mixed, min_chars_per_page=40) is True
+
+
+def test_needs_ocr_does_not_trigger_on_short_digital_doc_with_signature_last_page(tmp_path):
+    # A 2-page digital regulation whose last page is a short signature block (< 40 chars)
+    # is 50% sparse by ratio, but should NOT trigger OCR on a single trailing page.
+    dense_page = "\n".join(
+        _draw_text(50, 740 - 18 * i, f"Article {i} : Disposition reglementaire detaillee de la COBAC.")
+        for i in range(6)
+    )
+    signature_page = _draw_text(50, 700, "Le President")
+    short_doc = tmp_path / "short_digital_with_sig.pdf"
+    short_doc.write_bytes(_build_pdf_bytes([dense_page, signature_page]))
+
+    assert needs_ocr(short_doc, min_chars_per_page=40) is False
+
+
+def test_needs_ocr_samples_tail_pages_to_detect_scanned_annexes(tmp_path):
+    # A 26-page document with 20 digital pages followed by 6 blank scanned annexes:
+    # head-only sampling (first 20 pages) would miss the annexes, whereas head+tail sampling catches them.
+    dense_page = "\n".join(
+        _draw_text(50, 740 - 18 * i, f"Article {i} : Disposition reglementaire detaillee de la COBAC.")
+        for i in range(4)
+    )
+    doc_with_annexes = tmp_path / "digital_plus_scanned_annexes.pdf"
+    doc_with_annexes.write_bytes(_build_pdf_bytes([dense_page] * 20 + [""] * 6))
+
+    assert needs_ocr(doc_with_annexes, min_chars_per_page=40) is True
 
 
 def test_run_ocr_if_needed_noop_when_disabled(tmp_path, monkeypatch):
