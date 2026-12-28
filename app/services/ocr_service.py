@@ -10,15 +10,26 @@ from app.core.config import settings
 logger = logging.getLogger("uvicorn.error")
 
 
-def needs_ocr(pdf_path: Path, min_chars_per_page: int | None = None) -> bool:
-    """Return True when average extracted character count per page falls below threshold."""
+def needs_ocr(
+    pdf_path: Path,
+    min_chars_per_page: int | None = None,
+    *,
+    sparse_page_ratio: float = 0.25,
+    max_sample_pages: int = 20,
+) -> bool:
+    """Return True when at least `sparse_page_ratio` of sampled pages fall below text threshold.
+
+    Uses per-page sparsity (rather than a whole-document average) so mixed digital+scanned
+    PDFs still trigger OCR (`ocrmypdf --skip-text` leaves digital pages untouched), and caps
+    inspection to the first `max_sample_pages` pages to avoid full-PDF double extraction.
+    """
     threshold = settings.OCR_MIN_CHARS_PER_PAGE if min_chars_per_page is None else min_chars_per_page
     with pdfplumber.open(pdf_path) as pdf:
         if not pdf.pages:
             return False
-        total_chars = sum(len((page.extract_text() or "").strip()) for page in pdf.pages)
-        avg_chars = total_chars / len(pdf.pages)
-    return avg_chars < threshold
+        sample = pdf.pages[:max_sample_pages]
+        sparse_pages = sum(1 for page in sample if len((page.extract_text() or "").strip()) < threshold)
+    return (sparse_pages / len(sample)) >= sparse_page_ratio
 
 
 def run_ocr_if_needed(pdf_path: Path, output_dir: Path | None = None) -> Path:
