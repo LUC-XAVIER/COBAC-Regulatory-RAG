@@ -91,9 +91,16 @@ class _FetchedResponse:
 
 def _is_forbidden_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     """Return True if the IP address is private, loopback, link-local, multicast, reserved,
-    unspecified, or an IPv4-mapped IPv6 address pointing to any of those."""
-    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
-        ip_obj = ip_obj.ipv4_mapped
+    unspecified, or an IPv6 transition address (IPv4-mapped, 6to4, Teredo) embedding one."""
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj.ipv4_mapped is not None and _is_forbidden_ip(ip_obj.ipv4_mapped):
+            return True
+        if ip_obj.sixtofour is not None and _is_forbidden_ip(ip_obj.sixtofour):
+            return True
+        if ip_obj.teredo is not None:
+            server, client = ip_obj.teredo
+            if _is_forbidden_ip(server) or _is_forbidden_ip(client):
+                return True
     return (
         ip_obj.is_private
         or ip_obj.is_loopback
@@ -122,7 +129,10 @@ def validate_public_url(
     if any(ch.isspace() or ord(ch) < 32 for ch in raw):
         raise InvalidURLError("URL contains invalid whitespace or control characters.")
 
-    parsed = urlparse(raw)
+    try:
+        parsed = urlparse(raw)
+    except ValueError as exc:
+        raise InvalidURLError("URL is malformed.") from exc
     scheme = parsed.scheme.lower()
     if scheme not in ALLOWED_SCHEMES:
         raise InvalidURLError("Only http and https URLs are allowed.")
@@ -175,7 +185,12 @@ def validate_public_url(
         if explicit_port is not None and explicit_port != default_port
         else host_for_netloc
     )
-    return urlunparse((scheme, canonical_netloc, parsed.path or "/", parsed.params, parsed.query, ""))
+    canonical = urlunparse(
+        (scheme, canonical_netloc, parsed.path or "/", parsed.params, parsed.query, "")
+    )
+    if len(canonical) > MAX_URL_LENGTH:
+        raise InvalidURLError("Canonical URL exceeds maximum allowed length.")
+    return canonical
 
 
 class _PDFLinkExtractor(HTMLParser):
@@ -208,8 +223,11 @@ def discover_pdf_links(html: str, base_url: str, *, max_links: int = 50) -> list
     discovered: list[str] = []
     seen: set[str] = set()
     for href in parser.hrefs:
-        resolved = urljoin(base_url, href)
-        parsed = urlparse(resolved)
+        try:
+            resolved = urljoin(base_url, href)
+            parsed = urlparse(resolved)
+        except ValueError:
+            continue
         if parsed.scheme.lower() not in ALLOWED_SCHEMES:
             continue
         if (parsed.hostname or "").lower() != base_host:
@@ -338,6 +356,7 @@ class WebLoader:
         self._client = http_client or httpx.Client(
             timeout=httpx.Timeout(timeout, connect=min(10.0, timeout)),
             follow_redirects=False,
+            trust_env=False,
         )
         self._resolver = resolver
         self._user_agent = user_agent or settings.WEB_USER_AGENT
@@ -409,7 +428,11 @@ class WebLoader:
         parser.parse(response.text.splitlines())
 
         crawl_delay = parser.crawl_delay(self._user_agent)
-        parsed_delay = float(crawl_delay) if crawl_delay is not None else None
+        parsed_delay = (
+            float(max(0, min(crawl_delay, MAX_CRAWL_DELAY_SECONDS)))
+            if crawl_delay is not None
+            else None
+        )
         entry = (parser, parsed_delay)
         self._robots_cache[origin] = entry
         return entry
@@ -426,6 +449,7 @@ class WebLoader:
         *,
         max_bytes: int,
         pdf_max_bytes: int | None = None,
+        allowed_host: str | None = None,
         check_robots: bool = True,
         allow_error_status: bool = False,
     ) -> tuple[_FetchedResponse, str]:
@@ -435,8 +459,10 @@ class WebLoader:
         headers = {"User-Agent": self._user_agent}
 
         for _ in range(self._max_redirects + 1):
-            robots_delay = self._enforce_robots(current_url) if check_robots else None
             host = (urlparse(current_url).hostname or "").lower()
+            if allowed_host is not None and host != allowed_host:
+                raise SSRFBlockedError("Redirect crossed allowed host boundary.")
+            robots_delay = self._enforce_robots(current_url) if check_robots else None
             self._apply_polite_delay(host, robots_delay=robots_delay)
 
             try:
@@ -447,7 +473,10 @@ class WebLoader:
                         location = response.headers.get("location")
                         if not location:
                             raise WebFetchError("Redirect response missing Location header.")
-                        next_url = urljoin(current_url, location)
+                        try:
+                            next_url = urljoin(current_url, location)
+                        except ValueError as exc:
+                            raise InvalidURLError("Redirect Location URL is malformed.") from exc
                         current_url = validate_public_url(next_url, resolver=self._resolver)
                         continue
 
@@ -539,7 +568,7 @@ class WebLoader:
                 fetched_at=fetched_at,
                 issuer=issuer,
             )
-            self._record_result(summary, pdf_name, result)
+            self._record_result(summary, final_url, result)
             return summary
 
         html = response.text
@@ -571,12 +600,16 @@ class WebLoader:
             summary.failed.append(final_url)
 
         if discover_pdfs and max_pdfs > 0:
+            base_host = (urlparse(final_url).hostname or "").lower()
             pdf_links = discover_pdf_links(html, final_url, max_links=max_pdfs)
             summary.discovered_pdfs = pdf_links
             for pdf_url in pdf_links:
                 try:
                     pdf_resp, pdf_final_url = self._safe_get(
-                        pdf_url, max_bytes=self._max_pdf_bytes, check_robots=True
+                        pdf_url,
+                        max_bytes=self._max_pdf_bytes,
+                        allowed_host=base_host,
+                        check_robots=True,
                     )
                 except WebLoaderError as exc:
                     logger.warning("Skipping discovered PDF %s: %s", pdf_url, exc)
@@ -595,7 +628,7 @@ class WebLoader:
                     fetched_at=datetime.now(UTC),
                     issuer=issuer,
                 )
-                self._record_result(summary, pdf_name, pdf_result)
+                self._record_result(summary, pdf_final_url, pdf_result)
 
         return summary
 
