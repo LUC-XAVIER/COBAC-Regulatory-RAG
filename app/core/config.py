@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -12,9 +13,18 @@ class Settings(BaseSettings):
     DATA_DIR: Path = BASE_DIR / "data"
     RAW_DIR: Path = BASE_DIR / "data" / "raw"
     STORAGE_DIR: Path = BASE_DIR / "data" / "storage"
+    STORAGE_BACKEND: Literal["local", "s3"] = "local"
+    S3_BUCKET: str | None = None
+    S3_ENDPOINT_URL: str | None = None
+    S3_REGION: str = "us-east-1"
+    S3_ACCESS_KEY_ID: str | None = None
+    S3_SECRET_ACCESS_KEY: str | None = None
+    S3_PREFIX: str = ""
+    S3_FORCE_PATH_STYLE: bool = True
 
     EMBEDDING_DIM: int
     EMBEDDING_MODEL: str
+    EMBEDDING_BATCH_SIZE: int = Field(default=32, ge=1, le=256)
     # Deprecated: superseded by MAX_TOKENS / OVERLAP_TOKENS in Chunking v2 (kept for .env backwards compatibility).
     MAX_CHARS: int = 1800
     OVERLAP_CHARS: int = 200
@@ -28,11 +38,18 @@ class Settings(BaseSettings):
     TOP_K: int = 5
     MIN_SCORE: float = 0.78
     MAX_UPLOAD_MB: int = 25
+    MAX_INGEST_BATCH_FILES: int = Field(default=50, ge=1, le=500)
+    MAX_INGEST_BATCH_MB: int = Field(default=100, ge=1)
 
     OCR_ENABLED: bool = False
     OCR_MIN_CHARS_PER_PAGE: int = Field(default=40, ge=0)
     OCR_LANGUAGE: str = Field(default="fra", pattern=r"^[a-z_]+(\+[a-z_]+)*$")
     OCR_TIMEOUT_SECONDS: int = Field(default=120, ge=1)
+
+    WEB_USER_AGENT: str = "COBAC-Regulatory-RAG-Bot/1.0 (+https://cobac-rag.local/bot)"
+    WEB_CRAWL_DELAY_SECONDS: float = Field(default=1.0, ge=0.0, le=30.0)
+    WEB_FETCH_TIMEOUT_SECONDS: float = Field(default=20.0, ge=1.0, le=120.0)
+    WEB_MAX_HTML_MB: int = Field(default=5, ge=1, le=25)
 
     DATABASE_URL: str | None = None
 
@@ -60,6 +77,12 @@ class Settings(BaseSettings):
     def _validate_token_chunk_settings(self) -> "Settings":
         if self.OVERLAP_TOKENS >= self.MAX_TOKENS:
             raise ValueError("OVERLAP_TOKENS must be strictly less than MAX_TOKENS")
+        return self
+
+    @model_validator(mode="after")
+    def _validate_storage_backend(self) -> "Settings":
+        if self.STORAGE_BACKEND == "s3" and not (self.S3_BUCKET and self.S3_BUCKET.strip()):
+            raise ValueError("S3_BUCKET must be set when STORAGE_BACKEND='s3'")
         return self
 
 

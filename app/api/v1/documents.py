@@ -129,9 +129,12 @@ def stream_document_file_endpoint(
     )
     session.commit()
 
+    media_type = (
+        "text/plain; charset=utf-8" if doc.storage_key.endswith(".txt") else "application/pdf"
+    )
     return StreamingResponse(
         chunk_iter,
-        media_type="application/pdf",
+        media_type=media_type,
         headers={
             "Content-Disposition": _content_disposition_inline(doc.filename),
             "Content-Length": str(size_bytes),
