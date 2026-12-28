@@ -46,6 +46,11 @@ class Settings(BaseSettings):
     OCR_LANGUAGE: str = Field(default="fra", pattern=r"^[a-z_]+(\+[a-z_]+)*$")
     OCR_TIMEOUT_SECONDS: int = Field(default=120, ge=1)
 
+    WEB_USER_AGENT: str = "COBAC-Regulatory-RAG-Bot/1.0 (+https://cobac-rag.local/bot)"
+    WEB_CRAWL_DELAY_SECONDS: float = Field(default=1.0, ge=0.0, le=30.0)
+    WEB_FETCH_TIMEOUT_SECONDS: float = Field(default=20.0, ge=1.0, le=120.0)
+    WEB_MAX_HTML_MB: int = Field(default=5, ge=1, le=25)
+
     DATABASE_URL: str | None = None
 
     SECRET_KEY: str = Field(min_length=32)
