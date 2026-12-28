@@ -72,8 +72,10 @@ def _is_not_found_error(exc: Exception) -> bool:
     if not isinstance(response, dict):
         return False
     code = str(response.get("Error", {}).get("Code", ""))
+    if code:
+        return code in {"404", "NoSuchKey", "NotFound"}
     status = response.get("ResponseMetadata", {}).get("HTTPStatusCode")
-    return code in {"404", "NoSuchKey", "NotFound"} or status == 404
+    return status == 404
 
 
 class S3Storage:
@@ -88,6 +90,7 @@ class S3Storage:
         access_key_id: str | None = None,
         secret_access_key: str | None = None,
         prefix: str = "",
+        force_path_style: bool = True,
         client: Any = None,
     ):
         if not bucket or not bucket.strip():
@@ -101,17 +104,20 @@ class S3Storage:
         else:
             try:
                 import boto3
+                from botocore.config import Config as BotocoreConfig
             except ImportError as exc:
                 raise RuntimeError(
-                    "boto3 is required when STORAGE_BACKEND='s3'. Install it with `uv add boto3`."
+                    "boto3 is required when STORAGE_BACKEND='s3'. Install it with `uv sync --extra s3`."
                 ) from exc
-            self._client = boto3.client(
-                "s3",
-                endpoint_url=endpoint_url or None,
-                region_name=region_name or None,
-                aws_access_key_id=access_key_id or None,
-                aws_secret_access_key=secret_access_key or None,
-            )
+            client_kwargs: dict[str, Any] = {
+                "endpoint_url": endpoint_url or None,
+                "region_name": region_name or None,
+                "aws_access_key_id": access_key_id or None,
+                "aws_secret_access_key": secret_access_key or None,
+            }
+            if force_path_style:
+                client_kwargs["config"] = BotocoreConfig(s3={"addressing_style": "path"})
+            self._client = boto3.client("s3", **client_kwargs)
 
     def _object_key(self, key: str) -> str:
         clean = _validate_storage_key(key)
@@ -186,6 +192,7 @@ def build_storage(cfg: Any, *, s3_client: Any = None) -> Storage:
             access_key_id=getattr(cfg, "S3_ACCESS_KEY_ID", None),
             secret_access_key=getattr(cfg, "S3_SECRET_ACCESS_KEY", None),
             prefix=getattr(cfg, "S3_PREFIX", "") or "",
+            force_path_style=getattr(cfg, "S3_FORCE_PATH_STYLE", True),
             client=s3_client,
         )
     return LocalStorage(cfg.STORAGE_DIR)

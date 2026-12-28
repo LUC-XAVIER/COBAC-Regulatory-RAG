@@ -20,6 +20,7 @@ class Settings(BaseSettings):
     S3_ACCESS_KEY_ID: str | None = None
     S3_SECRET_ACCESS_KEY: str | None = None
     S3_PREFIX: str = ""
+    S3_FORCE_PATH_STYLE: bool = True
 
     EMBEDDING_DIM: int
     EMBEDDING_MODEL: str
@@ -38,6 +39,7 @@ class Settings(BaseSettings):
     MIN_SCORE: float = 0.78
     MAX_UPLOAD_MB: int = 25
     MAX_INGEST_BATCH_FILES: int = Field(default=50, ge=1, le=500)
+    MAX_INGEST_BATCH_MB: int = Field(default=100, ge=1)
 
     OCR_ENABLED: bool = False
     OCR_MIN_CHARS_PER_PAGE: int = Field(default=40, ge=0)
