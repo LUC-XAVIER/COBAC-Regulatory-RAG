@@ -15,21 +15,31 @@ def needs_ocr(
     min_chars_per_page: int | None = None,
     *,
     sparse_page_ratio: float = 0.25,
+    min_sparse_pages: int = 2,
     max_sample_pages: int = 20,
 ) -> bool:
-    """Return True when at least `sparse_page_ratio` of sampled pages fall below text threshold.
+    """Return True when sampled pages indicate a scanned or partially scanned PDF.
 
-    Uses per-page sparsity (rather than a whole-document average) so mixed digital+scanned
-    PDFs still trigger OCR (`ocrmypdf --skip-text` leaves digital pages untouched), and caps
-    inspection to the first `max_sample_pages` pages to avoid full-PDF double extraction.
+    Samples head + tail pages (up to `max_sample_pages` total) so scanned annexes at the
+    end of long documents are detected without double-extracting huge digital PDFs.
+    Triggers when all sampled pages are sparse (e.g. 1-page scan) or when both
+    `sparse_pages >= min_sparse_pages` and `sparse_pages / len(sample) >= sparse_page_ratio`
+    (preventing false triggers on short digital docs with a signature-only final page).
     """
     threshold = settings.OCR_MIN_CHARS_PER_PAGE if min_chars_per_page is None else min_chars_per_page
     with pdfplumber.open(pdf_path) as pdf:
         if not pdf.pages:
             return False
-        sample = pdf.pages[:max_sample_pages]
+        if len(pdf.pages) <= max_sample_pages:
+            sample = pdf.pages
+        else:
+            head_count = max_sample_pages // 2
+            tail_count = max_sample_pages - head_count
+            sample = [*pdf.pages[:head_count], *pdf.pages[-tail_count:]]
         sparse_pages = sum(1 for page in sample if len((page.extract_text() or "").strip()) < threshold)
-    return (sparse_pages / len(sample)) >= sparse_page_ratio
+    if sparse_pages == len(sample):
+        return True
+    return sparse_pages >= min_sparse_pages and (sparse_pages / len(sample)) >= sparse_page_ratio
 
 
 def run_ocr_if_needed(pdf_path: Path, output_dir: Path | None = None) -> Path:
