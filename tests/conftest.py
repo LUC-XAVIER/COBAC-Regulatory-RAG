@@ -34,6 +34,22 @@ def _reset_rate_limiters():
     ingest_api.ingest_limiter.reset()
 
 
+@pytest.fixture(autouse=True)
+def _guard_background_session_factory(monkeypatch):
+    """Prevent background workers from ever opening a live DB session during tests."""
+    import app.db.session as db_session_mod
+    import app.services.ingest_job_service as ingest_job_mod
+
+    def _blocked_engine():
+        raise RuntimeError(
+            "Background job attempted to open a live DB session in tests; "
+            "override get_session_factory or pass session_factory explicitly."
+        )
+
+    monkeypatch.setattr(ingest_job_mod, "get_engine", _blocked_engine)
+    monkeypatch.setattr(db_session_mod, "get_engine", _blocked_engine)
+
+
 @pytest.fixture
 def client():
     return TestClient(app)
