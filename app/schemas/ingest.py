@@ -30,7 +30,7 @@ class WebIngestRequest(BaseModel):
     url: str = Field(..., min_length=1, max_length=2048)
     issuer: str | None = Field(default=None, max_length=50)
     discover_pdfs: bool = True
-    max_pdfs: int = Field(default=10, ge=0, le=50)
+    max_pdfs: int = Field(default=10, ge=0, le=20)
 
 
 class WebIngestResponse(BaseModel):

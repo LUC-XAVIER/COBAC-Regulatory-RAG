@@ -28,6 +28,8 @@ class DocumentSummary(BaseModel):
     status: DocumentStatusLiteral
     language: str
     page_count: int
+    source_url: str | None = None
+    fetched_at: datetime | None = None
     created_at: datetime
 
 

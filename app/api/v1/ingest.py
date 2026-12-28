@@ -289,6 +289,16 @@ def ingest_web(
                 detail="Crawling this URL is disallowed by robots.txt.",
             ) from exc
         except WebFetchError as exc:
+            audit(
+                session,
+                "web_ingest_failed",
+                request=request,
+                user=user,
+                target_type="web_source",
+                target_id=payload.url,
+                detail={"reason": "fetch_error"},
+            )
+            session.commit()
             raise HTTPException(
                 status_code=502,
                 detail="Could not fetch the target URL.",
