@@ -1,7 +1,7 @@
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
@@ -71,12 +71,12 @@ class Settings(BaseSettings):
     INVITE_EXPIRE_HOURS: int = Field(default=48, ge=1)
     CORS_ORIGINS: list[str] = ["http://localhost:5173"]
 
-    @field_validator("NVIDIA_API_KEY")
+    @field_validator("NVIDIA_API_KEY", "NVIDIA_BASE_URL", "NVIDIA_MODEL", "EMBEDDING_MODEL")
     @classmethod
-    def _validate_nvidia_api_key(cls, value: str) -> str:
+    def _validate_non_empty_provider_setting(cls, value: str, info: ValidationInfo) -> str:
         cleaned = value.strip()
         if not cleaned:
-            raise ValueError("NVIDIA_API_KEY must not be empty")
+            raise ValueError(f"{info.field_name} must not be empty")
         return cleaned
 
     @model_validator(mode="after")
