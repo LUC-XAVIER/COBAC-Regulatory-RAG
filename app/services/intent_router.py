@@ -6,13 +6,12 @@ import openai
 from openai import OpenAI
 
 from app.core.config import settings
-from app.services.prompt_builder import escape_xml
+from app.services.prompt_builder import escape_xml, sanitize_history_turns
 
 logger = logging.getLogger("uvicorn.error")
 
 _MAX_RECENT_TURNS = 4
 _MAX_TURN_CHARS = 300
-_ALLOWED_HISTORY_ROLES = {"user", "assistant"}
 
 INTENT_SYSTEM_PROMPT = """You are a strict intent classifier for a COBAC, CEMAC, and BEAC financial regulatory compliance assistant.
 Classify the user's message inside <user_message> into EXACTLY ONE of these four intents:
@@ -64,21 +63,17 @@ def _parse_intent_json(raw: str | None) -> Intent | None:
 
 
 def _format_recent_turns(recent_turns: list[dict[str, str]] | None) -> str:
-    if not recent_turns:
+    turns = sanitize_history_turns(
+        recent_turns,
+        max_turns=_MAX_RECENT_TURNS,
+        max_chars=_MAX_TURN_CHARS,
+    )
+    if not turns:
         return ""
-    sanitized: list[str] = []
-    for turn in recent_turns[-_MAX_RECENT_TURNS:]:
-        if not isinstance(turn, dict):
-            continue
-        role = str(turn.get("role", "")).strip().lower()
-        if role not in _ALLOWED_HISTORY_ROLES:
-            continue
-        content = str(turn.get("content", "")).strip()[:_MAX_TURN_CHARS]
-        if content:
-            escaped = escape_xml(content)
-            sanitized.append(f"<{role}>{escaped}</{role}>")
-    if not sanitized:
-        return ""
+    sanitized = [
+        f"<{turn['role']}>{escape_xml(turn['content'])}</{turn['role']}>"
+        for turn in turns
+    ]
     return "<recent_turns>\n" + "\n".join(sanitized) + "\n</recent_turns>\n\n"
 
 
