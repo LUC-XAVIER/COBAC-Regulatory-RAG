@@ -32,7 +32,11 @@ _STREAM_HEADER_RE = re.compile(
     r"^ANSWERABLE\s*:\s*(true|false)\s*(?:\r?\n|$)",
     re.IGNORECASE,
 )
-_STREAM_HEADER_PREFIX = "answerable:"
+_STREAM_HEADER_KEYWORD = "answerable"
+_STREAM_HEADER_PARTIAL_RE = re.compile(
+    r"^answerable(?:\s*(?::[^\n]*)?)?$",
+    re.IGNORECASE,
+)
 _MAX_STREAM_HEADER_BUFFER = 32
 _REFUSAL_MARKERS = (
     "the indexed documents do not contain",
@@ -391,11 +395,11 @@ class RAGService:
 
                 lowered_prefix = stripped_left.lower()
                 if (
-                    _STREAM_HEADER_PREFIX.startswith(lowered_prefix)
-                    or (
-                        lowered_prefix.startswith(_STREAM_HEADER_PREFIX)
-                        and "\n" not in stripped_left
-                        and len(stripped_left) <= _MAX_STREAM_HEADER_BUFFER
+                    "\n" not in stripped_left
+                    and len(stripped_left) <= _MAX_STREAM_HEADER_BUFFER
+                    and (
+                        _STREAM_HEADER_KEYWORD.startswith(lowered_prefix)
+                        or _STREAM_HEADER_PARTIAL_RE.match(stripped_left) is not None
                     )
                 ):
                     prefix_buf = stripped_left

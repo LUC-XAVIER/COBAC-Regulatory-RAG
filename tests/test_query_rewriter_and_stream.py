@@ -254,6 +254,23 @@ class TestPromptBuilderHistoryWindowing:
         assert messages[2]["content"] == "Assistant reply"
         assert "Current question?" in messages[3]["content"]
 
+    def test_build_messages_retains_full_window_when_history_ends_with_unpaired_user(self):
+        history = [
+            {"role": "user", "content": "U1"},
+            {"role": "assistant", "content": "A1"},
+            {"role": "user", "content": "U2"},
+            {"role": "assistant", "content": "A2"},
+            {"role": "user", "content": "U3"},
+            {"role": "assistant", "content": "A3"},
+            {"role": "user", "content": "U4_unpaired"},
+        ]
+
+        messages = build_messages("Current question?", _sample_retrieved_chunks(), history=history)
+
+        middle = messages[1:-1]
+        assert len(middle) == MAX_HISTORY_TURNS
+        assert [m["content"] for m in middle] == ["U1", "A1", "U2", "A2", "U3", "A3"]
+
     def test_build_messages_streaming_mode_uses_plain_text_instructions(self):
         messages = build_messages(
             "Quel est le ratio ?",
@@ -618,6 +635,25 @@ class TestRAGServiceRewritingAndStreaming:
         assert token_text == "This topic is not covered in the indexed texts."
         assert events[-2].citations == []
         assert events[-1].answerable is False
+        assert events[-1].response == token_text
+
+    def test_answer_stream_handles_split_header_with_space_before_colon(self):
+        retriever = MagicMock()
+        retriever.retrieve.return_value = _sample_retrieved_chunks()
+        generator = MagicMock()
+        generator.generate_stream.return_value = iter(
+            ["ANSWERABLE ", ": true\n", "Selon l'Article 12, le ratio est de 8%."]
+        )
+        intent_router = MagicMock()
+        intent_router.classify.return_value = Intent.REGULATORY_QUERY
+
+        rag = RAGService(retriever=retriever, generator=generator, intent_router=intent_router)
+        events = list(rag.answer_stream("Quel est le ratio ?", k=5, min_score=0.5))
+
+        token_text = "".join(e.content for e in events if isinstance(e, TokenEvent))
+        assert token_text == "Selon l'Article 12, le ratio est de 8%."
+        assert len(events[-2].citations) == 1
+        assert events[-1].answerable is True
         assert events[-1].response == token_text
 
     def test_answer_stream_buffers_json_fallback_without_leaking_raw_json_tokens(self):

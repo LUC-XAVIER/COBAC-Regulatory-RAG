@@ -67,11 +67,11 @@ def escape_xml(text: str, *, quote: bool = False) -> str:
 def sanitize_history_turns(
     history: list[dict[str, str]] | None,
     *,
-    max_turns: int = MAX_HISTORY_TURNS,
+    max_turns: int | None = MAX_HISTORY_TURNS,
     max_chars: int = MAX_HISTORY_TURN_CHARS,
 ) -> list[dict[str, str]]:
     """Keep bounded recent user/assistant turns and strip any embedded <context> blocks."""
-    if not history or max_turns <= 0 or max_chars <= 0:
+    if not history or (max_turns is not None and max_turns <= 0) or max_chars <= 0:
         return []
     sanitized: list[dict[str, str]] = []
     for turn in history:
@@ -87,14 +87,14 @@ def sanitize_history_turns(
         cleaned = _DOCUMENT_BLOCK_RE.sub("", cleaned).strip()[:max_chars]
         if cleaned:
             sanitized.append({"role": role, "content": cleaned})
-    return sanitized[-max_turns:]
+    return sanitized[-max_turns:] if max_turns is not None else sanitized
 
 
 def _build_chat_history_messages(
     history: list[dict[str, str]] | None,
 ) -> list[dict[str, str]]:
     """Build strictly alternating, XML-escaped (user, assistant) history messages."""
-    sanitized = sanitize_history_turns(history)
+    sanitized = sanitize_history_turns(history, max_turns=None)
     normalized: list[dict[str, str]] = []
     for turn in sanitized:
         role = turn["role"]
@@ -109,7 +109,10 @@ def _build_chat_history_messages(
             normalized.append(escaped_turn)
     if normalized and normalized[-1]["role"] == "user":
         normalized.pop()
-    return normalized
+    window = normalized[-MAX_HISTORY_TURNS:]
+    if window and window[0]["role"] != "user":
+        window = window[1:]
+    return window
 
 
 def build_messages(
