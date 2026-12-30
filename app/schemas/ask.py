@@ -17,6 +17,7 @@ class AskResponse(BaseModel):
     citations: list[Citation]
     intent: str = "regulatory_query"
     answerable: bool = True
+    rewritten_query: str | None = None
 
     @model_validator(mode="after")
     def _enforce_zero_citations_guardrail(self) -> "AskResponse":
