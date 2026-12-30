@@ -38,6 +38,8 @@ class Settings(BaseSettings):
     NVIDIA_API_KEY: str
     NVIDIA_BASE_URL: str
     NVIDIA_MODEL: str
+    INTENT_MODEL: str = ""
+    INTENT_TIMEOUT_SECONDS: int = Field(default=15, ge=1, le=120)
 
     TOP_K: int = 5
     MIN_SCORE: float = 0.78
@@ -78,6 +80,12 @@ class Settings(BaseSettings):
         if not cleaned:
             raise ValueError(f"{info.field_name} must not be empty")
         return cleaned
+
+    @model_validator(mode="after")
+    def _resolve_intent_model(self) -> "Settings":
+        cleaned = self.INTENT_MODEL.strip()
+        self.INTENT_MODEL = cleaned if cleaned else self.NVIDIA_MODEL
+        return self
 
     @model_validator(mode="after")
     def _distinct_audit_hmac_key(self) -> "Settings":
