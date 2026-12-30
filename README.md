@@ -26,7 +26,7 @@ Question ──► embedding (query:) ──► hybrid retriever (RRF, excludes 
 2. **Store & Ingest**: Regulatory PDFs are stored content-addressed (`documents/<sha256>.pdf`) via the `Storage` abstraction (local filesystem or S3/MinIO) with SHA-256 deduplication, async background ingest jobs, and official web source ingestion (`robots.txt` + `trafilatura`).
 3. **Load & Chunk**: PDFs are extracted with `pdfplumber` (including structured table extraction and optional OCR fallback for scanned pages) and split by Chunking v2 into E5 token-bounded, hierarchy-aware chunks (`Titre` / `Chapitre` / `Section` / `Article`).
 4. **Embed & Index**: Chunks are embedded with `intfloat/multilingual-e5-small` (384-dim, normalized, `passage:` / `query:` prefixes) and persisted in PostgreSQL 16 + `pgvector` with an HNSW cosine index and French `tsvector` full-text search index.
-5. **Retrieve & Generate**: Hybrid retrieval combines vector similarity and French FTS via Reciprocal Rank Fusion (RRF), excluding `abrogated` documents. `build_messages()` constructs structured `system` and `user` messages sent to the NVIDIA Build OpenAI-compatible API (`enable_thinking: False`).
+5. **Route, Rewrite, Retrieve & Generate**: `IntentRouter` classifies each query before retrieval (`regulatory_query`, `translation_or_language`, `chitchat_or_greeting`, `off_topic_or_injection`) and short-circuits non-RAG requests with zero citations. For multi-turn regulatory follow-ups, `QueryRewriter` condenses the question into a standalone search query (skipped on turn 1). Hybrid retrieval combines vector similarity and French FTS via Reciprocal Rank Fusion (RRF), excluding `abrogated` documents. `build_messages()` constructs XML-escaped `system`, bounded `(user, assistant)` history, and `<context>` messages sent to the NVIDIA Build OpenAI-compatible API (`enable_thinking: False`) in both synchronous and streaming modes.
 
 ## Project structure
 
@@ -34,7 +34,7 @@ Question ──► embedding (query:) ──► hybrid retriever (RRF, excludes 
 COBAC-Regulatory-RAG/
 ├── app/
 │   ├── main.py                  # FastAPI entry point, CORS, security-headers middleware, routers
-│   ├── dependencies.py          # Singleton embedder, generator, storage, RAG service
+│   ├── dependencies.py          # Singleton embedder, intent router, query rewriter, generator, storage, RAG service
 │   ├── api/
 │   │   ├── auth_deps.py         # Cookie session auth, CSRF enforcement & RBAC dependencies
 │   │   └── v1/
@@ -63,10 +63,12 @@ COBAC-Regulatory-RAG/
 │       ├── storage.py             # Local & S3 content-addressed PDF storage
 │       ├── document_service.py    # Document library & indexing service
 │       ├── ingest_job_service.py  # Async background ingestion job orchestration
+│       ├── intent_router.py       # Pre-RAG intent classifier with safe fallback
+│       ├── query_rewriter.py      # Multi-turn follow-up query condenser (skipped on turn 1)
 │       ├── retriever.py           # Hybrid pgvector + French FTS (RRF) retriever
-│       ├── prompt_builder.py      # Grounded system + user prompt messages
-│       ├── generator.py           # NVIDIA Build OpenAI-compatible LLM client
-│       └── rag_service.py         # Orchestrates retrieve → prompt → generate
+│       ├── prompt_builder.py      # Grounded system, bounded history & streaming prompt messages
+│       ├── generator.py           # NVIDIA Build OpenAI-compatible LLM client (sync & streaming)
+│       └── rag_service.py         # Orchestrates intent → rewrite → retrieve → prompt → generate/stream
 ├── migrations/                  # Alembic migrations (pgvector, FTS, audit triggers)
 ├── tests/                       # Pytest unit & PostgreSQL integration suite
 ├── docker-compose.yml           # Local PostgreSQL 16 + pgvector service (port 5433)
@@ -130,12 +132,15 @@ Example response:
 {
   "response": "…answer grounded in the retrieved articles…",
   "citations": [
-    { "source": "regulation.pdf", "page": 12, "snippet": "Article 7 …" }
-  ]
+    { "source": "regulation.pdf", "page": 12, "page_end": 13, "snippet": "Article 7 …" }
+  ],
+  "intent": "regulatory_query",
+  "answerable": true,
+  "rewritten_query": null
 }
 ```
 
-If no relevant chunks meet `MIN_SCORE`, the API returns a fixed refusal message with an empty `citations` list.
+If a query is classified as non-RAG, no relevant chunks meet `MIN_SCORE`, or the indexed texts do not support an answer (`answerable: false`), the API returns an empty `citations` list.
 
 ## Configuration
 
@@ -148,6 +153,8 @@ Settings are loaded by `app/core/config.py` from `<repo_root>/.env` (`utf-8-sig`
 | `EMBEDDING_DIM` | `384` | Vector dimension matching `pgvector` schema |
 | `NVIDIA_BASE_URL` | `https://integrate.api.nvidia.com/v1` | OpenAI-compatible LLM endpoint |
 | `NVIDIA_MODEL` | `nvidia/nemotron-3.5-super-vl-120b-a12b` | Generator model identifier |
+| `INTENT_MODEL` | *(defaults to `NVIDIA_MODEL`)* | Lightweight model for intent routing & query rewriting |
+| `INTENT_TIMEOUT_SECONDS` | `15` | Timeout (seconds) for intent router & query rewriter calls |
 | `NVIDIA_API_KEY` | *(required, non-empty)* | NVIDIA Build API key |
 | `SECRET_KEY` | *(required, >= 32 chars)* | Session & cryptographic secret |
 | `AUDIT_HMAC_KEY` | *(required, >= 32 chars, distinct from `SECRET_KEY`)* | HMAC key for query audit hashes |
