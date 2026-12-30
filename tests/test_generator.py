@@ -131,28 +131,64 @@ class TestSettingsHardening:
         assert Path(Settings.model_config["env_file"]).is_absolute()
         assert Settings.model_config["env_file_encoding"] == "utf-8-sig"
 
-    @pytest.mark.parametrize("bad_key", ["", "   ", "\t\n"])
-    def test_rejects_empty_or_whitespace_nvidia_api_key(self, bad_key):
-        with pytest.raises(ValidationError, match="NVIDIA_API_KEY"):
-            Settings(_env_file=None, **_base_settings_kwargs(NVIDIA_API_KEY=bad_key))
+    @pytest.mark.parametrize(
+        "field",
+        ["NVIDIA_API_KEY", "NVIDIA_BASE_URL", "NVIDIA_MODEL", "EMBEDDING_MODEL"],
+    )
+    @pytest.mark.parametrize("bad_value", ["", "   ", "\t\n"])
+    def test_rejects_empty_or_whitespace_required_provider_strings(self, field, bad_value):
+        with pytest.raises(ValidationError, match=field):
+            Settings(_env_file=None, **_base_settings_kwargs(**{field: bad_value}))
 
-    def test_strips_surrounding_whitespace_from_nvidia_api_key(self):
-        cfg = Settings(_env_file=None, **_base_settings_kwargs(NVIDIA_API_KEY="  valid-test-key  "))
-        assert cfg.NVIDIA_API_KEY == "valid-test-key"
+    @pytest.mark.parametrize(
+        "field",
+        ["NVIDIA_API_KEY", "NVIDIA_BASE_URL", "NVIDIA_MODEL", "EMBEDDING_MODEL"],
+    )
+    def test_strips_surrounding_whitespace_from_required_provider_strings(self, field):
+        cfg = Settings(_env_file=None, **_base_settings_kwargs(**{field: "  valid-value  "}))
+        assert getattr(cfg, field) == "valid-value"
 
-    def test_reads_utf8_bom_env_file_regardless_of_cwd(self, tmp_path, monkeypatch):
+    def test_reads_utf8_bom_env_file(self, tmp_path, monkeypatch):
         env_path = tmp_path / ".env"
         env_content = "\n".join(
             f"{k}={v}" for k, v in _base_settings_kwargs().items()
         )
         env_path.write_bytes(b"\xef\xbb\xbf" + env_content.encode("utf-8"))
 
-        elsewhere = tmp_path / "other_cwd"
-        elsewhere.mkdir()
-        monkeypatch.chdir(elsewhere)
         for key in _base_settings_kwargs():
             monkeypatch.delenv(key, raising=False)
 
         cfg = Settings(_env_file=env_path)
         assert cfg.NVIDIA_API_KEY == "test-nvidia-key"
         assert cfg.EMBEDDING_DIM == 384
+
+    def test_ignores_decoy_cwd_env_file_at_runtime(self, tmp_path, monkeypatch):
+        elsewhere = tmp_path / "other_cwd"
+        elsewhere.mkdir()
+        decoy_env = elsewhere / ".env"
+        decoy_env.write_text(
+            "\n".join(
+                f"{k}={v}"
+                for k, v in _base_settings_kwargs(
+                    NVIDIA_API_KEY="",
+                    EMBEDDING_DIM=999,
+                ).items()
+            ),
+            encoding="utf-8",
+        )
+
+        monkeypatch.chdir(elsewhere)
+        for key in _base_settings_kwargs():
+            monkeypatch.delenv(key, raising=False)
+
+        if (BASE_DIR / ".env").exists():
+            cfg = Settings()
+            assert cfg.NVIDIA_API_KEY.strip() != ""
+            assert cfg.EMBEDDING_DIM != 999
+        else:
+            with pytest.raises(ValidationError) as exc_info:
+                Settings()
+            # If the decoy CWD .env had been read, EMBEDDING_DIM=999 would be present
+            # and only NVIDIA_API_KEY would fail; missing anchored .env fails on all required fields.
+            missing_fields = {err["loc"][0] for err in exc_info.value.errors()}
+            assert "EMBEDDING_DIM" in missing_fields
