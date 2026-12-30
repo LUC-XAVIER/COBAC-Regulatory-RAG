@@ -1,113 +1,121 @@
 # COBAC Regulatory RAG
 
-A Retrieval-Augmented Generation (RAG) service that answers questions about COBAC, CEMAC and BEAC financial regulations. It answers **only** from the indexed regulatory documents and cites the source document and page for every claim.
+An enterprise Retrieval-Augmented Generation (RAG) platform for banks and microfinance institutions (MFIs) covering **COBAC, CEMAC, and BEAC** financial regulations. It answers strictly from indexed regulatory texts and cites the source document and page(s) for every regulatory claim.
 
-> **Status: work in progress.** The core pipeline (loading, chunking, embedding, indexing, retrieval, generation) is implemented. The HTTP endpoints, configuration and tests are still being built. See [Project status](#project-status).
+See [PROJECT_PLAN.md](PROJECT_PLAN.md) for the full phased roadmap and architecture.
 
 ## How it works
 
 ```
-PDF ──► loader ──► chunking ──► embedding ──► FAISS index + chunk store
-                                                      │
-Question ──► embedding ──► retriever (top-k) ◄────────┘
-                               │
-                         prompt builder ──► generator (Kimi K2.5) ──► answer + citations
+PDF / Official Web Source
+  ──► loader (pdfplumber + tables + optional OCR / trafilatura)
+  ──► chunking v2 (E5 token-aware + French hierarchy)
+  ──► embedding (intfloat/multilingual-e5-small, passage:)
+  ──► PostgreSQL 16 + pgvector (HNSW cosine + French tsvector FTS)
+                                            │
+Question ──► embedding (query:) ──► hybrid retriever (RRF, excludes abrogated)
+                                            │
+                                      prompt builder (system + user <context>)
+                                            │
+                                      generator (NVIDIA Build / OpenAI SDK)
+                                            │
+                                      grounded answer + citations
 ```
 
-1. **Load**: text is extracted page by page from each PDF (`pdfplumber`). Blank pages are skipped.
-2. **Chunk**: each page is split on `Article N` headings so that one regulatory article becomes one chunk. Every chunk keeps its source file name and page number.
-3. **Embed**: chunks are encoded with `intfloat/multilingual-e5-small` (multilingual, suited to French and English). Vectors are normalized.
-4. **Index**: vectors go into a FAISS `IndexFlatIP` wrapped in an `IndexIDMap`. With normalized vectors, inner product equals cosine similarity. The `IndexIDMap` lets us attach our own chunk ids.
-5. **Retrieve**: the question is embedded and the top-k most similar chunks are returned with scores.
-6. **Generate**: the chunks are placed in a prompt that instructs the model to answer only from the provided context, to say so explicitly when the context lacks the answer, and to cite document and page.
-7. **Respond**: the API returns the answer plus a list of citations (source, page, 200-character snippet).
+1. **Authenticate & Authorize**: All application endpoints require httpOnly cookie sessions, `X-CSRF-Token` validation on non-safe methods, and 3-tier RBAC (`user`, `admin`, `superadmin`) with Argon2id passwords, invite-only onboarding, admin TOTP 2FA, rate limiting, and an append-only PostgreSQL `audit_log`.
+2. **Store & Ingest**: Regulatory PDFs are stored content-addressed (`documents/<sha256>.pdf`) via the `Storage` abstraction (local filesystem or S3/MinIO) with SHA-256 deduplication, async background ingest jobs, and official web source ingestion (`robots.txt` + `trafilatura`).
+3. **Load & Chunk**: PDFs are extracted with `pdfplumber` (including structured table extraction and optional OCR fallback for scanned pages) and split by Chunking v2 into E5 token-bounded, hierarchy-aware chunks (`Titre` / `Chapitre` / `Section` / `Article`).
+4. **Embed & Index**: Chunks are embedded with `intfloat/multilingual-e5-small` (384-dim, normalized, `passage:` / `query:` prefixes) and persisted in PostgreSQL 16 + `pgvector` with an HNSW cosine index and French `tsvector` full-text search index.
+5. **Retrieve & Generate**: Hybrid retrieval combines vector similarity and French FTS via Reciprocal Rank Fusion (RRF), excluding `abrogated` documents. `build_messages()` constructs structured `system` and `user` messages sent to the NVIDIA Build OpenAI-compatible API (`enable_thinking: False`).
 
 ## Project structure
 
 ```
-Project_COBAC/
+COBAC-Regulatory-RAG/
 ├── app/
-│   ├── main.py              # FastAPI application entry point
-│   ├── dependencies.py      # Dependency wiring (planned)
-│   ├── api/v1/
-│   │   ├── ask.py           # POST question endpoint (planned)
-│   │   └── ingest.py        # PDF ingestion endpoint (planned)
+│   ├── main.py                  # FastAPI entry point, CORS, CSRF middleware, routers
+│   ├── dependencies.py          # Singleton embedder, generator, storage, RAG service
+│   ├── api/
+│   │   ├── auth_deps.py         # Cookie session auth & RBAC dependencies
+│   │   └── v1/
+│   │       ├── admin.py         # Superadmin user invites, roles, and lifecycle management
+│   │       ├── auth.py          # Login, logout, password change, accept-invite, TOTP 2FA
+│   │       ├── ask.py           # Authenticated RAG Q&A endpoint + audit logging
+│   │       ├── documents.py     # Regulatory Document Library & PDF streaming API
+│   │       └── ingest.py        # Sync/async PDF upload & web ingestion endpoints
 │   ├── core/
-│   │   └── config.py        # Settings (planned)
-│   ├── schemas/
-│   │   ├── ask.py           # AskRequest, AskResponse, Citation
-│   │   └── ingest.py        # IngestResponse, Status
-│   ├── services/
-│   │   ├── loader.py        # PDF → per-page text
-│   │   ├── chunking.py      # Page text → article-level chunks
-│   │   ├── embedding.py     # Sentence-transformers wrapper
-│   │   ├── indexer.py       # FAISS index (add, search, save, load)
-│   │   ├── retriever.py     # Query → top-k chunks
-│   │   ├── prompt_builder.py# Grounded prompt with sources
-│   │   ├── generator.py     # LLM call
-│   │   └── rag_service.py   # Orchestrates retrieve → prompt → generate
-│   └── store/
-│       └── chunk_store.py   # id → chunk mapping, saved as JSON
-├── data/
-│   ├── raw/                 # Source PDFs
-│   └── index/               # Saved FAISS index and chunk store
-├── tests/
+│   │   ├── config.py            # Pydantic Settings anchored to BASE_DIR/.env
+│   │   └── security.py          # Argon2id, session tokens, HMAC audit helpers, TOTP
+│   ├── db/
+│   │   ├── models.py            # SQLAlchemy 2.0 models (users, sessions, documents, chunks, audit_log, ...)
+│   │   └── session.py           # Engine & session factory
+│   ├── schemas/                 # Pydantic v2 request/response schemas
+│   └── services/
+│       ├── loader.py            # PDF text, table extraction, and optional OCR
+│       ├── web_loader.py        # Official regulatory website loader
+│       ├── chunking.py          # Structure-aware, E5 token-bounded Chunking v2
+│       ├── embedding.py         # Sentence-transformers E5 wrapper
+│       ├── storage.py           # Local & S3 content-addressed PDF storage
+│       ├── ingestion.py         # Document indexing & async job pipeline
+│       ├── retriever.py         # Hybrid pgvector + French FTS (RRF) retriever
+│       ├── prompt_builder.py    # Grounded system + user prompt messages
+│       ├── generator.py         # NVIDIA Build OpenAI-compatible LLM client
+│       └── rag_service.py       # Orchestrates retrieve → prompt → generate
+├── migrations/                  # Alembic migrations (pgvector, FTS, audit triggers)
+├── tests/                       # Pytest unit & PostgreSQL integration suite
+├── docker-compose.yml           # Local PostgreSQL 16 + pgvector service (port 5433)
 ├── pyproject.toml
 └── uv.lock
 ```
 
 ## Requirements
 
-- Python 3.12 or newer
-- [uv](https://docs.astral.sh/uv/) (Python package and project manager)
-- A free NVIDIA API key from [build.nvidia.com](https://build.nvidia.com/) (for the generator)
+- Python 3.12+
+- [uv](https://docs.astral.sh/uv/)
+- Docker (for PostgreSQL 16 + `pgvector`)
+- An NVIDIA Build API key from [build.nvidia.com](https://build.nvidia.com/)
 
 ## Getting started
 
-```bash
-# 1. Install dependencies exactly as pinned in uv.lock
-#    (uv sync creates the .venv virtual environment and installs into it)
+```powershell
+# 1. Install dependencies from uv.lock
 uv sync
 
-# 2. Provide your API key. The generator reads this environment variable.
-#    Never commit the key to git.
-export NVIDIA_API_KEY="nvapi-..."
+# 2. Start PostgreSQL 16 + pgvector (localhost:5433)
+docker compose up -d
 
-# 3. Start the API with auto-reload on code changes
-#    (uvicorn is the ASGI server; "app.main:app" means the `app` object in app/main.py)
-uv run uvicorn app.main:app --reload
+# 3. Configure .env at the repository root (never commit .env)
+#    Required: DATABASE_URL, NVIDIA_API_KEY, NVIDIA_BASE_URL, NVIDIA_MODEL,
+#              EMBEDDING_DIM, EMBEDDING_MODEL, SECRET_KEY, AUDIT_HMAC_KEY
+
+# 4. Run database migrations
+uv run python -m alembic upgrade head
+
+# 5. Start the API server
+uv run python -m uvicorn app.main:app --reload
 ```
 
-Interactive API documentation is generated by FastAPI at `http://127.0.0.1:8000/docs`.
+Interactive OpenAPI documentation is available at `http://127.0.0.1:8000/docs`.
 
-On Windows, set the key in PowerShell with `$env:NVIDIA_API_KEY = "nvapi-..."`.
+> On Windows hosts where Application Control blocks `.venv\Scripts\*.exe`, invoke tools as Python modules (`uv run python -m uvicorn ...`, `uv run python -m pytest -v`, `uv run python -m alembic ...`, `uv run python -m ruff check .`).
+> The first run downloads `intfloat/multilingual-e5-small` from Hugging Face; once cached, `app/main.py` defaults to `HF_HUB_OFFLINE=1`.
 
-> The first run downloads the embedding model from Hugging Face, so it needs internet access once.
+## Core API endpoints
 
-## Usage
+All endpoints below require an authenticated session cookie (and `X-CSRF-Token` on `POST`/`PATCH`/`DELETE`), except `/api/v1/auth/login` and `/api/v1/auth/accept-invite`.
 
-Put the regulatory PDFs in `data/raw/`, then ingest them so they are chunked, embedded and indexed.
+- **Auth & Users**: `POST /api/v1/auth/login`, `POST /api/v1/auth/logout`, `GET /api/v1/auth/me`, `POST /api/v1/auth/accept-invite`, `POST /api/v1/admin/users/invite` (superadmin), TOTP 2FA endpoints.
+- **Documents**: `GET /api/v1/documents`, `GET /api/v1/documents/{id}`, `GET /api/v1/documents/{id}/file` (PDF stream), `PATCH /api/v1/documents/{id}` (admin), `DELETE /api/v1/documents/{id}` (admin).
+- **Ingestion**: `POST /api/v1/ingest` (admin, supports `?async=true`), `GET /api/v1/ingest/jobs/{job_id}` (admin), `POST /api/v1/ingest/web` (admin).
+- **Compliance Q&A**: `POST /api/v1/ask`
 
-The two endpoints below are **planned**; their request and response shapes are defined in `app/schemas/`.
-
-**Ingest documents** (`POST /api/v1/ingest`) returns:
-
-| Field | Meaning |
-|---|---|
-| `ingested` | Files processed successfully |
-| `failed` | Files that could not be processed |
-| `total_chunks` | Number of chunks added to the index |
-| `status` | `success`, `partial` or `failure` |
-
-**Ask a question** (`POST /api/v1/ask`)
-
-Request:
+Example request (`POST /api/v1/ask`):
 
 ```json
-{ "question": "What are the capital requirements for a microfinance institution?" }
+{ "question": "Quelles sont les exigences de capital minimum pour une institution de microfinance ?" }
 ```
 
-Response:
+Example response:
 
 ```json
 {
@@ -118,45 +126,36 @@ Response:
 }
 ```
 
-If nothing relevant is retrieved, the service returns a fixed message saying no relevant information was found in the indexed documents, with an empty citation list.
+If no relevant chunks meet `MIN_SCORE`, the API returns a fixed refusal message with an empty `citations` list.
 
 ## Configuration
 
-| Setting | Current value | Where |
+Settings are loaded by `app/core/config.py` from `<repo_root>/.env` (`utf-8-sig`) and environment variables:
+
+| Setting | Default / Example | Description |
 |---|---|---|
-| Embedding model | `intfloat/multilingual-e5-small` | `services/embedding.py` |
-| Generator model | `moonshotai/kimi-k2.5` (override with `NVIDIA_MODEL`) | `services/generator.py` |
-| API base URL | `https://integrate.api.nvidia.com/v1` (override with `NVIDIA_BASE_URL`) | `services/generator.py` |
-| Max answer tokens | 1024 | `services/generator.py` |
-| Chunks retrieved (`k`) | 5 | `services/rag_service.py` |
-| API key | `NVIDIA_API_KEY` environment variable | environment |
+| `DATABASE_URL` | `postgresql+psycopg://cobac:CHANGE_ME@127.0.0.1:5433/cobac_rag` | PostgreSQL + pgvector connection string |
+| `EMBEDDING_MODEL` | `intfloat/multilingual-e5-small` | Sentence-Transformers embedding model |
+| `EMBEDDING_DIM` | `384` | Vector dimension matching `pgvector` schema |
+| `NVIDIA_BASE_URL` | `https://integrate.api.nvidia.com/v1` | OpenAI-compatible LLM endpoint |
+| `NVIDIA_MODEL` | `moonshotai/kimi-k2.5` | Generator model identifier |
+| `NVIDIA_API_KEY` | *(required, non-empty)* | NVIDIA Build API key |
+| `SECRET_KEY` | *(required, >= 32 chars)* | Session & cryptographic secret |
+| `AUDIT_HMAC_KEY` | *(required, >= 32 chars, distinct from `SECRET_KEY`)* | HMAC key for query audit hashes |
+| `COOKIE_SECURE` | `True` (`False` for local HTTP dev) | `Secure` flag on session cookies |
+| `STORAGE_BACKEND` | `local` (`local` or `s3`) | Document storage backend |
+| `TOP_K` / `MIN_SCORE` | `5` / `0.78` | Retrieval depth and relevance threshold |
 
-## Development
+## Development & testing
 
-```bash
-# Run the tests (pytest discovers files named test_*.py in tests/)
-uv run pytest
+```powershell
+# Run the full test suite (uses isolated cobac_rag_test DB with rollback fixtures)
+uv run python -m pytest -v
 
-# Lint the code with Ruff
-uv run ruff check .
+# Lint with Ruff
+uv run python -m ruff check .
 ```
-
-## Project status
-
-**Implemented**: PDF loading, article-level chunking, embeddings, FAISS indexing, chunk store, retrieval, prompt building, generation, orchestration, request/response schemas.
-
-**To do**:
-
-- [ ] `ask` and `ingest` API routes and registering them in `main.py` (it still serves the starter "Hello" route)
-- [ ] Settings in `core/config.py` and dependency wiring
-- [ ] Tests (`test_chunking.py`, `test_retriever.py`, `test_ask_endpoint.py` are empty)
-- [ ] Add the `query: ` / `passage: ` prefixes that E5 embedding models expect
-- [ ] Make chunking robust: articles spanning pages, in-text "Article N" references, case variations, maximum chunk size
-- [ ] Add a minimum similarity score so weak matches trigger the "no relevant information" answer
-- [ ] Declare the `openai` dependency (`uv add openai`) and remove unused ones (`langchain`, `langchain-community`) from `pyproject.toml`
-- [ ] Ensure all source files are saved as UTF-8
-- [ ] Compare against an Azure AI Foundry variant
 
 ## Disclaimer
 
-This tool assists with navigating regulatory texts. It does not replace the official documents or professional legal advice. Always verify answers against the cited source.
+This tool assists with navigating COBAC, CEMAC, and BEAC regulatory texts. It does not replace official publications or professional legal advice. Always verify answers against the cited source document and page.
