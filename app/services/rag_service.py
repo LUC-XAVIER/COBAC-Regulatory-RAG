@@ -1,6 +1,11 @@
 import json
 import logging
 import re
+from collections.abc import Iterator
+from typing import Literal
+
+import openai
+from pydantic import BaseModel
 
 from app.schemas.ask import AskResponse, Citation
 from app.services.generator import Generator
@@ -11,11 +16,14 @@ from app.services.prompt_builder import (
     build_messages,
     build_translation_messages,
 )
-from app.services.retriever import Retriever
+from app.services.query_rewriter import QueryRewriter
+from app.services.retriever import RetrievedChunk, Retriever
 
 logger = logging.getLogger("uvicorn.error")
 
 _DEFAULT_REFUSAL_MESSAGE = "No relevant information found in the indexed documents."
+_LLM_UNAVAILABLE_MESSAGE = "The language model service is unavailable. Please try again shortly."
+_TRANSLATION_FALLBACK_MESSAGE = "Unable to produce a translation response for this request."
 _STRUCTURED_ENVELOPE_RE = re.compile(
     r'"answerable"\s*:\s*(?:true|false)\b',
     re.IGNORECASE,
@@ -24,12 +32,52 @@ _REFUSAL_MARKERS = (
     "the indexed documents do not contain",
     "indexed documents do not contain",
     "no relevant information found in the indexed documents",
+    "the context does not contain",
+    "provided documents do not contain",
+    "indexed documents do not mention",
+    "indexed documents do not specify",
     "les documents indexés ne contiennent pas",
     "les documents indexes ne contiennent pas",
+    "les documents fournis ne contiennent pas",
+    "les documents indexés ne mentionnent pas",
+    "les documents indexes ne mentionnent pas",
+    "les documents indexés ne précisent pas",
+    "les documents indexes ne precisent pas",
     "ne figure pas dans les documents indexés",
     "ne figure pas dans les documents indexes",
     "aucune information pertinente",
 )
+
+
+class IntentEvent(BaseModel):
+    type: Literal["intent"] = "intent"
+    intent: str
+
+
+class TokenEvent(BaseModel):
+    type: Literal["token"] = "token"
+    content: str
+
+
+class CitationsEvent(BaseModel):
+    type: Literal["citations"] = "citations"
+    citations: list[Citation]
+
+
+class DoneEvent(BaseModel):
+    type: Literal["done"] = "done"
+    intent: str
+    answerable: bool
+    response: str
+    rewritten_query: str | None = None
+
+
+class ErrorEvent(BaseModel):
+    type: Literal["error"] = "error"
+    detail: str
+
+
+RAGStreamEvent = IntentEvent | TokenEvent | CitationsEvent | DoneEvent | ErrorEvent
 
 
 def _extract_structured_rag_dict(text: str) -> dict | None:
@@ -81,16 +129,54 @@ def _parse_structured_rag_response(raw_text: str) -> tuple[bool, str]:
     return True, cleaned
 
 
+def _build_citations(retrieved: list[RetrievedChunk]) -> list[Citation]:
+    return [
+        Citation(
+            source=r.chunk.source,
+            page=r.chunk.page,
+            page_end=r.chunk.page_end,
+            snippet=r.chunk.text[:200],
+        )
+        for r in retrieved
+    ]
+
+
 class RAGService:
     def __init__(
         self,
         retriever: Retriever,
         generator: Generator,
         intent_router: IntentRouter | None = None,
+        query_rewriter: QueryRewriter | None = None,
     ):
         self.retriever = retriever
         self.generator = generator
         self.intent_router = intent_router
+        self.query_rewriter = query_rewriter
+
+    def _classify_intent(
+        self,
+        question: str,
+        recent_turns: list[dict[str, str]] | None = None,
+    ) -> Intent:
+        intent = (
+            self.intent_router.classify(question, recent_turns=recent_turns)
+            if self.intent_router is not None
+            else Intent.REGULATORY_QUERY
+        )
+        logger.info("classified intent: %s", intent.value)
+        return intent
+
+    def _resolve_search_query(
+        self,
+        question: str,
+        recent_turns: list[dict[str, str]] | None = None,
+    ) -> tuple[str, str | None]:
+        if self.query_rewriter is not None and recent_turns:
+            rewritten = self.query_rewriter.rewrite(question, history=recent_turns)
+            changed = rewritten if rewritten != question.strip() else None
+            return rewritten, changed
+        return question, None
 
     def answer(
         self,
@@ -99,12 +185,7 @@ class RAGService:
         min_score: float = 0.0,
         recent_turns: list[dict[str, str]] | None = None,
     ) -> AskResponse:
-        intent = (
-            self.intent_router.classify(question, recent_turns=recent_turns)
-            if self.intent_router is not None
-            else Intent.REGULATORY_QUERY
-        )
-        logger.info("classified intent: %s", intent.value)
+        intent = self._classify_intent(question, recent_turns=recent_turns)
 
         if intent is Intent.OFF_TOPIC_OR_INJECTION:
             return AskResponse(
@@ -123,11 +204,11 @@ class RAGService:
             )
 
         if intent is Intent.TRANSLATION_OR_LANGUAGE:
-            messages = build_translation_messages(question)
+            messages = build_translation_messages(question, history=recent_turns)
             answer_text = self.generator.generate(messages).strip()
             if not answer_text:
                 return AskResponse(
-                    response="Unable to produce a translation response for this request.",
+                    response=_TRANSLATION_FALLBACK_MESSAGE,
                     citations=[],
                     intent=intent.value,
                     answerable=False,
@@ -139,7 +220,8 @@ class RAGService:
                 answerable=True,
             )
 
-        found = self.retriever.retrieve(question, k=k)
+        search_query, _ = self._resolve_search_query(question, recent_turns=recent_turns)
+        found = self.retriever.retrieve(search_query, k=k)
         logger.info("retrieval scores: %s", [round(r.score, 3) for r in found])
         retrieved = [r for r in found if r.score >= min_score]
 
@@ -151,7 +233,7 @@ class RAGService:
                 answerable=False,
             )
 
-        messages = build_messages(question, retrieved)
+        messages = build_messages(question, retrieved, history=recent_turns)
         raw_answer = self.generator.generate(messages)
         answerable, answer_text = _parse_structured_rag_response(raw_answer)
 
@@ -163,18 +245,118 @@ class RAGService:
                 answerable=False,
             )
 
-        citations = [
-            Citation(
-                source=r.chunk.source,
-                page=r.chunk.page,
-                page_end=r.chunk.page_end,
-                snippet=r.chunk.text[:200],
-            )
-            for r in retrieved
-        ]
         return AskResponse(
             response=answer_text,
-            citations=citations,
+            citations=_build_citations(retrieved),
             intent=intent.value,
             answerable=True,
+        )
+
+    def answer_stream(
+        self,
+        question: str,
+        k: int = 5,
+        min_score: float = 0.0,
+        recent_turns: list[dict[str, str]] | None = None,
+    ) -> Iterator[RAGStreamEvent]:
+        intent = self._classify_intent(question, recent_turns=recent_turns)
+        yield IntentEvent(intent=intent.value)
+
+        if intent is Intent.OFF_TOPIC_OR_INJECTION:
+            yield TokenEvent(content=OFF_TOPIC_REFUSAL_RESPONSE)
+            yield CitationsEvent(citations=[])
+            yield DoneEvent(
+                intent=intent.value,
+                answerable=False,
+                response=OFF_TOPIC_REFUSAL_RESPONSE,
+            )
+            return
+
+        if intent is Intent.CHITCHAT_OR_GREETING:
+            yield TokenEvent(content=GREETING_RESPONSE)
+            yield CitationsEvent(citations=[])
+            yield DoneEvent(
+                intent=intent.value,
+                answerable=True,
+                response=GREETING_RESPONSE,
+            )
+            return
+
+        if intent is Intent.TRANSLATION_OR_LANGUAGE:
+            messages = build_translation_messages(question, history=recent_turns)
+            tokens: list[str] = []
+            try:
+                for token in self.generator.generate_stream(messages):
+                    if not token:
+                        continue
+                    tokens.append(token)
+                    yield TokenEvent(content=token)
+            except openai.OpenAIError:
+                logger.warning("Streaming translation failed due to upstream LLM error")
+                yield ErrorEvent(detail=_LLM_UNAVAILABLE_MESSAGE)
+                return
+
+            full_text = "".join(tokens).strip()
+            if not full_text:
+                yield TokenEvent(content=_TRANSLATION_FALLBACK_MESSAGE)
+                yield CitationsEvent(citations=[])
+                yield DoneEvent(
+                    intent=intent.value,
+                    answerable=False,
+                    response=_TRANSLATION_FALLBACK_MESSAGE,
+                )
+                return
+
+            yield CitationsEvent(citations=[])
+            yield DoneEvent(
+                intent=intent.value,
+                answerable=True,
+                response=full_text,
+            )
+            return
+
+        search_query, rewritten_query = self._resolve_search_query(
+            question,
+            recent_turns=recent_turns,
+        )
+        found = self.retriever.retrieve(search_query, k=k)
+        logger.info("retrieval scores: %s", [round(r.score, 3) for r in found])
+        retrieved = [r for r in found if r.score >= min_score]
+
+        if not retrieved:
+            yield TokenEvent(content=_DEFAULT_REFUSAL_MESSAGE)
+            yield CitationsEvent(citations=[])
+            yield DoneEvent(
+                intent=intent.value,
+                answerable=False,
+                response=_DEFAULT_REFUSAL_MESSAGE,
+                rewritten_query=rewritten_query,
+            )
+            return
+
+        messages = build_messages(question, retrieved, history=recent_turns, streaming=True)
+        tokens = []
+        try:
+            for token in self.generator.generate_stream(messages):
+                if not token:
+                    continue
+                tokens.append(token)
+                yield TokenEvent(content=token)
+        except openai.OpenAIError:
+            logger.warning("Streaming regulatory answer failed due to upstream LLM error")
+            yield ErrorEvent(detail=_LLM_UNAVAILABLE_MESSAGE)
+            return
+
+        raw_answer = "".join(tokens)
+        answerable, answer_text = _parse_structured_rag_response(raw_answer)
+        if not raw_answer.strip():
+            yield TokenEvent(content=answer_text)
+        citations = _build_citations(retrieved) if answerable else []
+
+        yield CitationsEvent(citations=citations)
+        yield DoneEvent(
+            intent=intent.value,
+            answerable=answerable,
+            response=answer_text,
+            rewritten_query=rewritten_query,
         )
