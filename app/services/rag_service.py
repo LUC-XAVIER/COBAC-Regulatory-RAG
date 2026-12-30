@@ -28,14 +28,26 @@ _STRUCTURED_ENVELOPE_RE = re.compile(
     r'"answerable"\s*:\s*(?:true|false)\b',
     re.IGNORECASE,
 )
+_STREAM_HEADER_RE = re.compile(
+    r"^ANSWERABLE\s*:\s*(true|false)\s*(?:\r?\n|$)",
+    re.IGNORECASE,
+)
+_STREAM_HEADER_PREFIX = "answerable:"
+_MAX_STREAM_HEADER_BUFFER = 32
 _REFUSAL_MARKERS = (
     "the indexed documents do not contain",
     "indexed documents do not contain",
     "no relevant information found in the indexed documents",
     "the context does not contain",
+    "the provided context does not",
     "provided documents do not contain",
     "indexed documents do not mention",
     "indexed documents do not specify",
+    "this topic is not covered",
+    "not covered in the indexed",
+    "le contexte ne contient pas",
+    "les textes indexés ne mentionnent pas",
+    "les textes indexes ne mentionnent pas",
     "les documents indexés ne contiennent pas",
     "les documents indexes ne contiennent pas",
     "les documents fournis ne contiennent pas",
@@ -220,7 +232,7 @@ class RAGService:
                 answerable=True,
             )
 
-        search_query, _ = self._resolve_search_query(question, recent_turns=recent_turns)
+        search_query, rewritten_query = self._resolve_search_query(question, recent_turns=recent_turns)
         found = self.retriever.retrieve(search_query, k=k)
         logger.info("retrieval scores: %s", [round(r.score, 3) for r in found])
         retrieved = [r for r in found if r.score >= min_score]
@@ -231,6 +243,7 @@ class RAGService:
                 citations=[],
                 intent=intent.value,
                 answerable=False,
+                rewritten_query=rewritten_query,
             )
 
         messages = build_messages(question, retrieved, history=recent_turns)
@@ -243,6 +256,7 @@ class RAGService:
                 citations=[],
                 intent=intent.value,
                 answerable=False,
+                rewritten_query=rewritten_query,
             )
 
         return AskResponse(
@@ -250,6 +264,7 @@ class RAGService:
             citations=_build_citations(retrieved),
             intent=intent.value,
             answerable=True,
+            rewritten_query=rewritten_query,
         )
 
     def answer_stream(
@@ -285,10 +300,16 @@ class RAGService:
         if intent is Intent.TRANSLATION_OR_LANGUAGE:
             messages = build_translation_messages(question, history=recent_turns)
             tokens: list[str] = []
+            started = False
             try:
                 for token in self.generator.generate_stream(messages):
                     if not token:
                         continue
+                    if not started:
+                        token = token.lstrip()
+                        if not token:
+                            continue
+                        started = True
                     tokens.append(token)
                     yield TokenEvent(content=token)
             except openai.OpenAIError:
@@ -335,22 +356,99 @@ class RAGService:
             return
 
         messages = build_messages(question, retrieved, history=recent_turns, streaming=True)
-        tokens = []
+        mode: Literal["detect", "stream", "json"] = "detect"
+        header_answerable: bool | None = None
+        prefix_buf = ""
+        emitted_tokens: list[str] = []
+        json_chunks: list[str] = []
         try:
             for token in self.generator.generate_stream(messages):
                 if not token:
                     continue
-                tokens.append(token)
-                yield TokenEvent(content=token)
+                if mode == "stream":
+                    emitted_tokens.append(token)
+                    yield TokenEvent(content=token)
+                    continue
+                if mode == "json":
+                    json_chunks.append(token)
+                    continue
+
+                prefix_buf += token
+                stripped_left = prefix_buf.lstrip()
+                if not stripped_left:
+                    prefix_buf = ""
+                    continue
+
+                if stripped_left in {"`", "``"}:
+                    prefix_buf = stripped_left
+                    continue
+
+                if stripped_left.startswith(("{", "```")):
+                    mode = "json"
+                    json_chunks.append(stripped_left)
+                    prefix_buf = ""
+                    continue
+
+                lowered_prefix = stripped_left.lower()
+                if (
+                    _STREAM_HEADER_PREFIX.startswith(lowered_prefix)
+                    or (
+                        lowered_prefix.startswith(_STREAM_HEADER_PREFIX)
+                        and "\n" not in stripped_left
+                        and len(stripped_left) <= _MAX_STREAM_HEADER_BUFFER
+                    )
+                ):
+                    prefix_buf = stripped_left
+                    continue
+
+                header_match = _STREAM_HEADER_RE.match(stripped_left)
+                if header_match is not None:
+                    header_answerable = header_match.group(1).lower() == "true"
+                    remainder = stripped_left[header_match.end() :].lstrip()
+                    mode = "stream"
+                    prefix_buf = ""
+                    if remainder:
+                        emitted_tokens.append(remainder)
+                        yield TokenEvent(content=remainder)
+                    continue
+
+                mode = "stream"
+                emitted_tokens.append(stripped_left)
+                yield TokenEvent(content=stripped_left)
+                prefix_buf = ""
         except openai.OpenAIError:
             logger.warning("Streaming regulatory answer failed due to upstream LLM error")
             yield ErrorEvent(detail=_LLM_UNAVAILABLE_MESSAGE)
             return
 
-        raw_answer = "".join(tokens)
-        answerable, answer_text = _parse_structured_rag_response(raw_answer)
-        if not raw_answer.strip():
+        if mode == "detect" and prefix_buf:
+            header_match = _STREAM_HEADER_RE.match(prefix_buf)
+            if header_match is not None:
+                header_answerable = header_match.group(1).lower() == "true"
+                remainder = prefix_buf[header_match.end() :].lstrip()
+                if remainder:
+                    emitted_tokens.append(remainder)
+                    yield TokenEvent(content=remainder)
+            else:
+                emitted_tokens.append(prefix_buf)
+                yield TokenEvent(content=prefix_buf)
+
+        if mode == "json":
+            raw_json = "".join(json_chunks)
+            answerable, answer_text = _parse_structured_rag_response(raw_json)
             yield TokenEvent(content=answer_text)
+        else:
+            body = "".join(emitted_tokens).strip()
+            if not body:
+                answerable = False
+                answer_text = _DEFAULT_REFUSAL_MESSAGE
+                yield TokenEvent(content=answer_text)
+            elif header_answerable is not None:
+                answerable = header_answerable
+                answer_text = body
+            else:
+                answerable, answer_text = _parse_structured_rag_response(body)
+
         citations = _build_citations(retrieved) if answerable else []
 
         yield CitationsEvent(citations=citations)
