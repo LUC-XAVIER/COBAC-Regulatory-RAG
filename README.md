@@ -33,10 +33,10 @@ Question ──► embedding (query:) ──► hybrid retriever (RRF, excludes 
 ```
 COBAC-Regulatory-RAG/
 ├── app/
-│   ├── main.py                  # FastAPI entry point, CORS, CSRF middleware, routers
+│   ├── main.py                  # FastAPI entry point, CORS, security-headers middleware, routers
 │   ├── dependencies.py          # Singleton embedder, generator, storage, RAG service
 │   ├── api/
-│   │   ├── auth_deps.py         # Cookie session auth & RBAC dependencies
+│   │   ├── auth_deps.py         # Cookie session auth, CSRF enforcement & RBAC dependencies
 │   │   └── v1/
 │   │       ├── admin.py         # Superadmin user invites, roles, and lifecycle management
 │   │       ├── auth.py          # Login, logout, password change, accept-invite, TOTP 2FA
@@ -51,12 +51,18 @@ COBAC-Regulatory-RAG/
 │   │   └── session.py           # Engine & session factory
 │   ├── schemas/                 # Pydantic v2 request/response schemas
 │   └── services/
+│       ├── auth_service.py      # Authentication, sessions & append-only audit helpers
+│       ├── invite_service.py    # Invite-only onboarding token lifecycle
+│       ├── totp_service.py      # Admin TOTP 2FA enrollment & verification
+│       ├── rate_limit.py        # Fixed-window rate limiter
 │       ├── loader.py            # PDF text, table extraction, and optional OCR
+│       ├── ocr_service.py       # Optional OCRmyPDF/Tesseract fallback
 │       ├── web_loader.py        # Official regulatory website loader
 │       ├── chunking.py          # Structure-aware, E5 token-bounded Chunking v2
 │       ├── embedding.py         # Sentence-transformers E5 wrapper
 │       ├── storage.py           # Local & S3 content-addressed PDF storage
-│       ├── ingestion.py         # Document indexing & async job pipeline
+│       ├── document_service.py  # Document library & indexing service
+│       ├── ingest_job_service.py# Async background ingestion job orchestration
 │       ├── retriever.py         # Hybrid pgvector + French FTS (RRF) retriever
 │       ├── prompt_builder.py    # Grounded system + user prompt messages
 │       ├── generator.py         # NVIDIA Build OpenAI-compatible LLM client
@@ -84,7 +90,8 @@ uv sync
 # 2. Start PostgreSQL 16 + pgvector (localhost:5433)
 docker compose up -d
 
-# 3. Configure .env at the repository root (never commit .env)
+# 3. Copy .env.example to .env at the repository root and fill in secrets (never commit .env)
+Copy-Item .env.example .env
 #    Required: DATABASE_URL, NVIDIA_API_KEY, NVIDIA_BASE_URL, NVIDIA_MODEL,
 #              EMBEDDING_DIM, EMBEDDING_MODEL, SECRET_KEY, AUDIT_HMAC_KEY
 
@@ -92,13 +99,15 @@ docker compose up -d
 uv run python -m alembic upgrade head
 
 # 5. Start the API server
+#    On a fresh machine without a cached embedding model, allow the initial download once:
+#    $env:HF_HUB_OFFLINE = "0"
 uv run python -m uvicorn app.main:app --reload
 ```
 
 Interactive OpenAPI documentation is available at `http://127.0.0.1:8000/docs`.
 
 > On Windows hosts where Application Control blocks `.venv\Scripts\*.exe`, invoke tools as Python modules (`uv run python -m uvicorn ...`, `uv run python -m pytest -v`, `uv run python -m alembic ...`, `uv run python -m ruff check .`).
-> The first run downloads `intfloat/multilingual-e5-small` from Hugging Face; once cached, `app/main.py` defaults to `HF_HUB_OFFLINE=1`.
+> `app/main.py` sets `HF_HUB_OFFLINE=1` by default at import time so cached embeddings load without Hugging Face Hub calls. On a fresh machine where `intfloat/multilingual-e5-small` is not yet cached, set `$env:HF_HUB_OFFLINE = "0"` (or `HF_HUB_OFFLINE=0`) for the initial run.
 
 ## Core API endpoints
 
@@ -138,7 +147,7 @@ Settings are loaded by `app/core/config.py` from `<repo_root>/.env` (`utf-8-sig`
 | `EMBEDDING_MODEL` | `intfloat/multilingual-e5-small` | Sentence-Transformers embedding model |
 | `EMBEDDING_DIM` | `384` | Vector dimension matching `pgvector` schema |
 | `NVIDIA_BASE_URL` | `https://integrate.api.nvidia.com/v1` | OpenAI-compatible LLM endpoint |
-| `NVIDIA_MODEL` | `moonshotai/kimi-k2.5` | Generator model identifier |
+| `NVIDIA_MODEL` | `nvidia/nemotron-3.5-super-vl-120b-a12b` | Generator model identifier |
 | `NVIDIA_API_KEY` | *(required, non-empty)* | NVIDIA Build API key |
 | `SECRET_KEY` | *(required, >= 32 chars)* | Session & cryptographic secret |
 | `AUDIT_HMAC_KEY` | *(required, >= 32 chars, distinct from `SECRET_KEY`)* | HMAC key for query audit hashes |
