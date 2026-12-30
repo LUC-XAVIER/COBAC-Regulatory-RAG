@@ -1,4 +1,5 @@
 from functools import lru_cache
+from typing import Annotated
 
 from fastapi import Depends
 from sqlalchemy.orm import Session
@@ -27,9 +28,9 @@ def get_generator() -> Generator:
     return Generator(model=settings.NVIDIA_MODEL)
 
 
-def get_retriever(session: Session = Depends(get_session)) -> Retriever:
+def get_retriever(session: Annotated[Session, Depends(get_session)]) -> Retriever:
     return Retriever(session=session, embedding_model=get_embedding_model())
 
 
-def get_rag_service(retriever: Retriever = Depends(get_retriever)) -> RAGService:
+def get_rag_service(retriever: Annotated[Retriever, Depends(get_retriever)]) -> RAGService:
     return RAGService(retriever=retriever, generator=get_generator())

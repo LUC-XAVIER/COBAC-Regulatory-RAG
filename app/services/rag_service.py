@@ -1,8 +1,9 @@
-from app.services.retriever import Retriever
-from app.services.prompt_builder import build_messages
-from app.services.generator import Generator
-from app.schemas.ask import AskResponse, Citation
 import logging
+
+from app.schemas.ask import AskResponse, Citation
+from app.services.generator import Generator
+from app.services.prompt_builder import build_messages
+from app.services.retriever import Retriever
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -22,8 +23,8 @@ class RAGService:
                 citations=[],
             )
 
-        prompt = build_messages(question, retrieved)
-        answer_text = self.generator.generate(prompt)
+        messages = build_messages(question, retrieved)
+        answer_text = self.generator.generate(messages)
 
         citations = [
             Citation(source=r.chunk.source, page=r.chunk.page, snippet=r.chunk.text[:200])

@@ -1,14 +1,18 @@
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_file=BASE_DIR / ".env",
+        env_file_encoding="utf-8-sig",
+        extra="ignore",
+    )
 
     DATA_DIR: Path = BASE_DIR / "data"
     RAW_DIR: Path = BASE_DIR / "data" / "raw"
@@ -66,6 +70,14 @@ class Settings(BaseSettings):
     INGEST_RATE_LIMIT_PER_HOUR: int = Field(default=10, ge=1)
     INVITE_EXPIRE_HOURS: int = Field(default=48, ge=1)
     CORS_ORIGINS: list[str] = ["http://localhost:5173"]
+
+    @field_validator("NVIDIA_API_KEY", "NVIDIA_BASE_URL", "NVIDIA_MODEL", "EMBEDDING_MODEL")
+    @classmethod
+    def _validate_non_empty_provider_setting(cls, value: str, info: ValidationInfo) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError(f"{info.field_name} must not be empty")
+        return cleaned
 
     @model_validator(mode="after")
     def _distinct_audit_hmac_key(self) -> "Settings":

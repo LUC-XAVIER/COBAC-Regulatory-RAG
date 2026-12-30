@@ -1,4 +1,5 @@
 import logging
+
 import openai
 from openai import OpenAI
 
@@ -16,11 +17,11 @@ class Generator:
         )
         self.model = model or settings.NVIDIA_MODEL
 
-    def generate(self, prompt: str) -> str:
+    def generate(self, messages: list[dict[str, str]]) -> str:
         try:
             response = self.client.chat.completions.create(
                 model=self.model,
-                messages=[{"role": "user", "content": prompt}],
+                messages=messages,
                 max_tokens=1024,
                 temperature=0.2,
                 extra_body={"chat_template_kwargs": {"enable_thinking": False}},
