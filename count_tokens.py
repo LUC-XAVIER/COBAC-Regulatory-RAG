@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+
 from app.dependencies import get_embedding_model
 
 model = get_embedding_model().model
