@@ -51,22 +51,22 @@ COBAC-Regulatory-RAG/
 │   │   └── session.py           # Engine & session factory
 │   ├── schemas/                 # Pydantic v2 request/response schemas
 │   └── services/
-│       ├── auth_service.py      # Authentication, sessions & append-only audit helpers
-│       ├── invite_service.py    # Invite-only onboarding token lifecycle
-│       ├── totp_service.py      # Admin TOTP 2FA enrollment & verification
-│       ├── rate_limit.py        # Fixed-window rate limiter
-│       ├── loader.py            # PDF text, table extraction, and optional OCR
-│       ├── ocr_service.py       # Optional OCRmyPDF/Tesseract fallback
-│       ├── web_loader.py        # Official regulatory website loader
-│       ├── chunking.py          # Structure-aware, E5 token-bounded Chunking v2
-│       ├── embedding.py         # Sentence-transformers E5 wrapper
-│       ├── storage.py           # Local & S3 content-addressed PDF storage
-│       ├── document_service.py  # Document library & indexing service
-│       ├── ingest_job_service.py# Async background ingestion job orchestration
-│       ├── retriever.py         # Hybrid pgvector + French FTS (RRF) retriever
-│       ├── prompt_builder.py    # Grounded system + user prompt messages
-│       ├── generator.py         # NVIDIA Build OpenAI-compatible LLM client
-│       └── rag_service.py       # Orchestrates retrieve → prompt → generate
+│       ├── auth_service.py        # Authentication, sessions & append-only audit helpers
+│       ├── invite_service.py      # Invite-only onboarding token lifecycle
+│       ├── totp_service.py        # Admin TOTP 2FA enrollment & verification
+│       ├── rate_limit.py          # Fixed-window rate limiter
+│       ├── loader.py              # PDF text, table extraction, and optional OCR
+│       ├── ocr_service.py         # Optional OCRmyPDF/Tesseract fallback
+│       ├── web_loader.py          # Official regulatory website loader
+│       ├── chunking.py            # Structure-aware, E5 token-bounded Chunking v2
+│       ├── embedding.py           # Sentence-transformers E5 wrapper
+│       ├── storage.py             # Local & S3 content-addressed PDF storage
+│       ├── document_service.py    # Document library & indexing service
+│       ├── ingest_job_service.py  # Async background ingestion job orchestration
+│       ├── retriever.py           # Hybrid pgvector + French FTS (RRF) retriever
+│       ├── prompt_builder.py      # Grounded system + user prompt messages
+│       ├── generator.py           # NVIDIA Build OpenAI-compatible LLM client
+│       └── rag_service.py         # Orchestrates retrieve → prompt → generate
 ├── migrations/                  # Alembic migrations (pgvector, FTS, audit triggers)
 ├── tests/                       # Pytest unit & PostgreSQL integration suite
 ├── docker-compose.yml           # Local PostgreSQL 16 + pgvector service (port 5433)
