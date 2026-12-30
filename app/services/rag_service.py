@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 
 from app.schemas.ask import AskResponse, Citation
 from app.services.generator import Generator
@@ -15,6 +16,10 @@ from app.services.retriever import Retriever
 logger = logging.getLogger("uvicorn.error")
 
 _DEFAULT_REFUSAL_MESSAGE = "No relevant information found in the indexed documents."
+_STRUCTURED_ENVELOPE_RE = re.compile(
+    r'"answerable"\s*:\s*(?:true|false)\b',
+    re.IGNORECASE,
+)
 _REFUSAL_MARKERS = (
     "the indexed documents do not contain",
     "indexed documents do not contain",
@@ -29,14 +34,14 @@ _REFUSAL_MARKERS = (
 
 def _extract_structured_rag_dict(text: str) -> dict | None:
     """Scan for the first valid JSON object containing boolean 'answerable' and string 'answer'."""
-    decoder = json.JSONDecoder()
+    decoder = json.JSONDecoder(strict=False)
     idx = 0
     while True:
         start = text.find("{", idx)
         if start == -1:
             return None
         try:
-            parsed, end = decoder.raw_decode(text, start)
+            parsed, _ = decoder.raw_decode(text, start)
         except json.JSONDecodeError:
             idx = start + 1
             continue
@@ -46,11 +51,11 @@ def _extract_structured_rag_dict(text: str) -> dict | None:
             and isinstance(parsed.get("answer"), str)
         ):
             return parsed
-        idx = end
+        idx = start + 1
 
 
 def _parse_structured_rag_response(raw_text: str) -> tuple[bool, str]:
-    """Parse structured {"answerable": bool, "answer": str} output with safe plain-text fallback."""
+    """Parse structured {"answerable": bool, "answer": str} output with fail-closed guardrails."""
     cleaned = raw_text.strip()
     if not cleaned:
         return False, _DEFAULT_REFUSAL_MESSAGE
@@ -61,6 +66,13 @@ def _parse_structured_rag_response(raw_text: str) -> tuple[bool, str]:
         if not answer_text:
             return False, _DEFAULT_REFUSAL_MESSAGE
         return parsed["answerable"], answer_text
+
+    # If the model attempted a structured JSON envelope that failed decoding
+    # (e.g. truncated output or unescaped quotes), fail closed instead of leaking raw JSON
+    # or attaching citations to an explicit refusal.
+    if _STRUCTURED_ENVELOPE_RE.search(cleaned):
+        logger.warning("Malformed structured RAG response; failing closed with zero citations")
+        return False, _DEFAULT_REFUSAL_MESSAGE
 
     lowered = cleaned.lower()
     if any(marker in lowered for marker in _REFUSAL_MARKERS):
