@@ -1,3 +1,4 @@
+import contextlib
 import logging
 from collections.abc import Iterator
 
@@ -53,7 +54,8 @@ class Generator:
             finally:
                 close = getattr(stream, "close", None)
                 if callable(close):
-                    close()
+                    with contextlib.suppress(Exception):
+                        close()
         except openai.APIStatusError as e:
             logger.error("NVIDIA API streaming error %s: %s", e.status_code, e.response.text)
             raise
